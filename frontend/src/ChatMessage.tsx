@@ -1,8 +1,9 @@
-import { memo, useEffect, useId, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import { Button } from "./Button";
 import { markdown } from "./markdown";
 import { tr } from "./i18n";
 import { formatDuration } from "./duration";
+import { formatThinkingDuration, splitThinkingContent } from "./thinking";
 const MSG_ICONS = {
   copy: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
   speak:
@@ -27,12 +28,15 @@ export function imageSrc(b64: string) {
 export type Message = {
   role: "user" | "assistant";
   content: string;
+  thinking?: string;
+  thinking_elapsed?: number | null;
   elapsed?: number;
   context_tokens?: number | null;
   context_exact?: boolean;
   context_limit?: number;
   history_trimmed?: boolean;
   truncated?: boolean;
+  truncation_reason?: string | null;
   files?: { name: string; content?: string }[];
   images?: string[];
   image_names?: string[];
@@ -53,6 +57,8 @@ type Props = {
   stage?: string;
   error?: string;
   animate?: boolean;
+  streaming?: boolean;
+  showThinking?: boolean;
 };
 function Icon({
   icon,
@@ -139,6 +145,70 @@ function Answer({
   );
 }
 
+function ReasoningBlock({
+  text,
+  elapsed,
+  active,
+  hasAnswer,
+}: {
+  text: string;
+  elapsed?: number | null;
+  active: boolean;
+  hasAnswer: boolean;
+}) {
+  const userToggled = useRef(false);
+  const [open, setOpen] = useState(active && !hasAnswer);
+  const bodyId = useId();
+
+  useEffect(() => {
+    if (userToggled.current) return;
+    setOpen(active && !hasAnswer);
+  }, [active, hasAnswer]);
+
+  const title =
+    active && !hasAnswer
+      ? tr("Думаю…")
+      : formatThinkingDuration(elapsed);
+
+  return (
+    <div className={"reasoning-block" + (open ? " is-open" : "")}>
+      <Button
+        type="button"
+        className="reasoning-toggle"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => {
+          userToggled.current = true;
+          setOpen((prev) => !prev);
+        }}
+      >
+        <svg
+          className="reasoning-chevron"
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+        >
+          <path
+            d="M6 3.5 10.5 8 6 12.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+        <span className={active && !hasAnswer ? "reasoning-label is-live" : "reasoning-label"}>
+          {title}
+        </span>
+      </Button>
+      {open && (
+        <div className="reasoning-body" id={bodyId}>
+          <div dangerouslySetInnerHTML={{ __html: markdown(text) }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export const ChatMessage = memo(function ChatMessage({
   message: m,
   index,
@@ -147,9 +217,19 @@ export const ChatMessage = memo(function ChatMessage({
   stage,
   error,
   animate,
+  streaming = false,
+  showThinking = false,
 }: Props) {
-  const user = m.role === "user",
-    text = m.content || "";
+  const user = m.role === "user";
+  const rawText = m.content || "";
+  const split = user
+    ? { thinking: "", answer: rawText }
+    : splitThinkingContent(rawText, m.thinking || "");
+  const answerText = split.answer;
+  const thinkingText = split.thinking;
+  const showReasoningBlock = !user && showThinking && thinkingText.length > 0;
+  const copyValue = user ? rawText : answerText;
+  const isThinkingPhase = streaming && !answerText.trim() && thinkingText.length > 0;
   return (
     <div
       className={"message " + m.role + (className ? " " + className : "")}
@@ -177,7 +257,7 @@ export const ChatMessage = memo(function ChatMessage({
                 })}
               </div>
             ) : null}
-            {text.split("\n").map((line, i) => (
+            {rawText.split("\n").map((line, i) => (
               <span key={i}>
                 {i > 0 && <br />}
                 {line}
@@ -204,7 +284,19 @@ export const ChatMessage = memo(function ChatMessage({
             )}
           </div>
         ) : (
-          <Answer text={text} copy={actions?.copy} />
+          <>
+            {showReasoningBlock && (
+              <ReasoningBlock
+                text={thinkingText}
+                elapsed={m.thinking_elapsed}
+                active={isThinkingPhase}
+                hasAnswer={answerText.trim().length > 0}
+              />
+            )}
+            {answerText.trim().length > 0 && (
+              <Answer text={answerText} copy={actions?.copy} />
+            )}
+          </>
         )}
         {!user &&
           !stage &&
@@ -217,15 +309,23 @@ export const ChatMessage = memo(function ChatMessage({
               {m.history_trimmed && (
                 <span>{tr("Ранние сообщения не вошли в контекст")}</span>
               )}
-              {m.truncated && <strong>{tr("Достигнут лимит ответа")}</strong>}
+              {m.truncated && (
+                <strong>
+                  {tr(
+                    m.truncation_reason === "interrupted"
+                      ? "Ответ неполный: связь с Ollama прервалась"
+                      : "Достигнут лимит ответа",
+                  )}
+                </strong>
+              )}
             </div>
           )}
-        {(!stage || actions) && (
+        {!error && (!stage || actions) && (
           <div className="message-actions">
             <Icon
               icon="copy"
               label={tr("Копировать")}
-              click={() => actions?.copy(text)}
+              click={() => actions?.copy(copyValue)}
             />
             {user && (!actions || actions.menu) && (
               <Button
@@ -240,10 +340,14 @@ export const ChatMessage = memo(function ChatMessage({
                   actions?.menu?.(e.currentTarget, index);
                 }}
               >
-                •••
+                <svg className="ico dots-ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" />
+                  <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
+                  <circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" />
+                </svg>
               </Button>
             )}
-            {!user && <SpeakButton text={text} speak={actions?.speak} />}
+            {!user && <SpeakButton text={answerText} speak={actions?.speak} />}
             {!user && (!actions || actions.retry) && (
               <Icon
                 icon="retry"

@@ -6,6 +6,15 @@ from backend import core
 
 
 class ChatRepository:
+    def _emit_history(self, changed=None):
+        """Tell the window about the chats. Only the changed one goes with its messages:
+        the window already has the rest, and they can hold many megabytes of photos."""
+        chats = [dict(chat) for chat in self.chats]
+        for chat in chats:
+            if chat["id"] != changed:
+                chat.pop("messages", None)
+        self._emit("history_changed", chats)
+
     def _save_chat(self, chat_id, model, messages, create=True, generation_options=None):
         """Store a conversation. All-or-nothing: if the file cannot be written, memory is rolled back.
 
@@ -68,7 +77,7 @@ class ChatRepository:
                     chat.clear()
                     chat.update(old_state)
                 raise OSError(f"Не удалось записать файл истории: {core.chats_path()}")
-        self._emit("history_changed", self.chats)
+        self._emit_history(chat_id)
         return chat_id
 
     def rename_chat(self, chat_id, title):
@@ -88,7 +97,7 @@ class ChatRepository:
                 else:
                     chat.pop("title", None)
                 return {"ok": False, "error": "Не удалось сохранить новое название: история не записалась на диск."}
-        self._emit("history_changed", self.chats)
+        self._emit_history()
         return {"ok": True}
 
     def set_chat_options(self, chat_id, options):
@@ -145,7 +154,7 @@ class ChatRepository:
                 self.chats = old_chats
                 chat["messages"] = old_messages
                 return {"ok": False, "error": "Не удалось сохранить историю."}
-        self._emit("history_changed", self.chats)
+        self._emit_history(chat_id)
         return {"ok": True, "deleted": deleted}
 
     def delete_chat(self, chat_id):
@@ -167,7 +176,7 @@ class ChatRepository:
             self.chats = remaining
             # A failed write must also leave running generations intact.
             self._cancel_chat_tasks(ids)
-        self._emit("history_changed", self.chats)
+        self._emit_history()
         return {"ok": True}
 
     def export_chat(self, chat_id):

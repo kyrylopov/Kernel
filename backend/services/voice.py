@@ -8,10 +8,12 @@ from backend import core
 
 
 class Voice:
-    def _voice_ready(self):
+    def _voice_status(self):
         quality = self.settings.get("voice_quality", core.WHISPER_DEFAULT_QUALITY)
         size, _ = core.WHISPER_QUALITY.get(quality, core.WHISPER_QUALITY[core.WHISPER_DEFAULT_QUALITY])
-        return bool(core.find_whisper_exe()) and core.whisper_model_ready(size)
+        exe, trusted = core.voice_engine("whisper")
+        model = core.whisper_model_ready(size)
+        return {"ready": trusted and model, "model": model, "changed": bool(exe) and not trusted}
 
     def prepare_voice(self):
         with self._lock:
@@ -77,7 +79,7 @@ class Voice:
                 frames = wav.getnframes()
                 if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or rate != 16000:
                     raise ValueError("Ожидается моно-запись 16 бит.")
-                if frames / rate > core.normalize_dictation_limit(self.settings.get("dictation_max_seconds", 120)) + 1:
+                if frames / rate > core.normalize_dictation_limit(self.settings.get("dictation_max_seconds")) + 1:
                     raise ValueError("Запись слишком длинная.")
         except wave.Error as exc:
             raise ValueError(f"Некорректный звуковой файл: {exc}")
@@ -162,7 +164,9 @@ class Voice:
                 return {"ok": False, "error": "В этом сообщении нечего озвучивать."}
             if not core.tts_ready(voice):
                 # Nothing is downloaded silently: the interface asks the user first and then calls prepare_tts().
-                return {"ok": False, "need_install": "tts", "voice": voice_label}
+                exe, trusted = core.voice_engine("piper")
+                return {"ok": False, "need_install": "tts", "voice": voice_label,
+                        "changed": bool(exe) and not trusted}
             path = os.path.join(core.tts_dir(), f"speech_{uuid.uuid4().hex}.wav")
             try:
                 core.synth_piper(clean, voice, path)

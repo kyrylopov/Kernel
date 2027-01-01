@@ -1,7 +1,6 @@
 from backend.models.chat import valid_chat_options
 import base64
-import os
-import tempfile
+import socket
 import threading
 import time
 import uuid
@@ -12,8 +11,27 @@ from backend import core
 from backend.services.chat_stream import ChatStream
 
 
+def _close_stream_response(response):
+    """Wake a blocked stream read by shutting its socket down, then close it."""
+    try:
+        shutdown = getattr(response, "shutdown", None)
+        if callable(shutdown):
+            shutdown(socket.SHUT_RDWR)
+        else:
+            raw = getattr(getattr(response, "fp", None), "raw", None)
+            sock = getattr(raw, "_sock", None) or getattr(raw, "sock", None)
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
 class ChatService(ChatStream):
-    def _prepare_attachments(self, attachments):
+    def _prepare_attachments(self, attachments, *, check_image=None):
         images, image_names, files = [], [], []
         attachments = attachments or []
         if not isinstance(attachments, list):
@@ -56,22 +74,15 @@ class ChatService(ChatStream):
                 raise RuntimeError(f"Файл «{name}» больше {self.MAX_ATTACHMENT_BYTES // 2**20} МБ.")
 
             if kind == "image":
+                if check_image:
+                    check_image(raw)
                 images.append(base64.b64encode(raw).decode("ascii"))
                 image_names.append(name)
             else:
                 suffix = Path(name).suffix.lower()
                 if suffix not in (".pdf", ".docx"):
                     suffix = ".txt"
-                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(raw)
-                    temp_path = tmp.name
-                try:
-                    content = core.read_attachment_text(temp_path)
-                finally:
-                    try:
-                        os.unlink(temp_path)
-                    except OSError:
-                        pass
+                content = core.attachment_from_bytes(raw, suffix)
                 if len(content) > core.MAX_ATTACH_CHARS:
                     content = content[:core.MAX_ATTACH_CHARS] + "\n[... файл обрезан ...]"
                 files.append({"name": name, "content": content})
@@ -107,12 +118,28 @@ class ChatService(ChatStream):
 
     def _cancel_chat_tasks(self, chat_ids):
         """Stop generations belonging to the deleted chats."""
+        closing = []
         with self._lock:
             for task_id, owner in self._task_chats.items():
                 if owner in chat_ids:
                     event = self._tasks.get(task_id)
                     if event:
                         event.set()
+                    response = self._task_responses.get(task_id)
+                    if response is not None:
+                        closing.append(response)
+        for response in closing:
+            _close_stream_response(response)
+
+    def _finish_chat(self, timeout):
+        """Stop the running answer and give it a few seconds to save what has arrived."""
+        with self._lock:
+            chats = set(self._task_chats.values())
+        self._cancel_chat_tasks(chats)
+        deadline = time.monotonic() + timeout
+        while (self._task_chats and self._chat_thread is not None and self._chat_thread.is_alive()
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
 
     def send_message(self, payload):
         if not isinstance(payload, dict) or any(
@@ -215,11 +242,13 @@ class ChatService(ChatStream):
             settings = {**self.settings, **(options or {})}
             if options and "context_mode" not in options:
                 settings["context_mode"] = core.normalize_context_mode(None, options["num_ctx_label"])
-            threading.Thread(
+            worker = threading.Thread(
                 target=self._chat_worker,
                 args=(task_id, stop_event, model, history, chat_id, mock_config, options, replacing, settings, retry),
                 daemon=True
-            ).start()
+            )
+            worker.start()
+            self._chat_thread = worker
             started_worker = True
             return {"ok": True, "task_id": task_id, "chat_id": chat_id, "user_message": user_message}
         finally:
@@ -269,7 +298,7 @@ class ChatService(ChatStream):
                 else:
                     self._emit("chat_stage", {"task_id": task_id, "stage": "Анализирую запрос"})
                 answer, speed, reported = self._generate_chat(
-                    task_id, stop_event, model, history, settings or self.settings, retry, meta)
+                    task_id, stop_event, model, history, settings or self.settings, retry, meta, replacing)
             elapsed = round(time.time() - started, 2)
             assistant = {"role": "assistant", "content": answer, "elapsed": elapsed,
                          "context_tokens": reported, **meta}
@@ -310,6 +339,8 @@ class ChatService(ChatStream):
             core.log_error("запрос к модели", exc)
             self._release_task(task_id)
             self._emit("chat_error", {"task_id": task_id, "chat_id":chat_id, "error": core.friendly_error(str(exc))})
+            if core.parse_required_ollama_version(str(exc)):
+                self._offer_ollama_update()
         finally:
             with self._lock:
                 self._task_responses.pop(task_id, None)
@@ -321,12 +352,10 @@ class ChatService(ChatStream):
             response = self._task_responses.get(task_id)
         if event:
             event.set()
-            # Closing the active response interrupts a stalled stream read on supported
-            # urllib/HTTPResponse implementations; the worker then saves the partial answer.
+            # Shutting the socket down interrupts a blocked read at any stage
+            # (prompt processing, thinking, answering); the worker then saves
+            # whatever partial answer was streamed so far.
             if response is not None:
-                try:
-                    response.close()
-                except Exception:
-                    pass
+                _close_stream_response(response)
             return {"ok": True}
         return {"ok": False}

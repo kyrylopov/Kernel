@@ -1,3 +1,11 @@
+import {
+  FALLBACK_THINKING_INFO,
+  type ModelThinkingInfo,
+  type ThinkingValue,
+  parseThinkingValueKey,
+  resolveSelectedThinkingValue,
+  thinkingLabel,
+} from "./thinking";
 import { readOptions } from "./chatApi";
 import type {
   Dialog,
@@ -197,7 +205,7 @@ export function connect() {
       message: codeWork ? (lang === "en"
         ? "Closing stops ongoing work. Unsaved Code drafts and attachments will be lost."
         : "Текущая работа остановится. Несохранённые черновики Kernel Code и вложения будут потеряны.") : tr(
-        "Текст черновика сохранён. Прикреплённые файлы и текущая генерация не сохраняются. Закрыть?",
+        "Текст черновика сохранён. Прикреплённые файлы не сохраняются, а текущая генерация остановится. Закрыть?",
       ),
       confirmText: tr("Закрыть"),
       cancelText: tr("Продолжить работу"),
@@ -247,19 +255,26 @@ export function connect() {
       toast(tr("Не удалось выполнить действие: {e}", { e: errorMessage(e) }));
     }
   }
+  /* all chats with their messages */
+  let chatsLoading: Promise<void> | null = null;
+  function loadChats() {
+    return (chatsLoading ||= (async () => {
+      let events: number, chats: Chat[];
+      do {
+        events = state.historyEvents;
+        chats = await api().get_chats();
+        // An event that came during the wait is newer than this answer: ask again.
+      } while (events !== state.historyEvents);
+      state.chats = chats || [];
+      renderSidebarChats();
+      renderHistory();
+    })().finally(() => {
+      chatsLoading = null;
+    }));
+  }
   function refreshStartupData() {
     if (!window.pywebview?.api || !state.bootstrap) return;
-    api()
-      .get_chats()
-      .then((chats) => {
-        // A history_changed event may arrive first if the user starts a chat immediately.
-        if (!state.startupChatsUpdated) {
-          state.chats = chats || [];
-          renderSidebarChats();
-          renderHistory();
-        }
-      })
-      .catch(() => {});
+    loadChats().catch(() => {});
     api()
       .get_models()
       .then((models) => {
@@ -268,11 +283,14 @@ export function connect() {
         renderModels();
       })
       .catch(() => {});
+    refreshVoiceStatus();
+  }
+  function refreshVoiceStatus() {
     api()
       .get_voice_status()
       .then((status) => {
         if (state.bootstrap?.voice)
-          state.bootstrap.voice.ready = !!(status && status.ready);
+          Object.assign(state.bootstrap.voice, { ready: false }, status);
         updateVoiceReadyText();
       })
       .catch(() => {});
@@ -549,6 +567,7 @@ export function connect() {
     cancelText = tr("Отмена"),
     skipText,
     danger = false,
+    focusCancel = danger,
     hideCancel = false,
   }: Dialog) {
     closeFloating();
@@ -637,7 +656,7 @@ export function connect() {
       if (field) {
         field.focus();
         field.select();
-      } else (danger && !hideCancel ? cancel : ok).focus();
+      } else (focusCancel && !hideCancel ? cancel : ok).focus();
     });
   }
   const uiConfirm = (opts: Dialog) => openModal(opts);
@@ -649,18 +668,21 @@ export function connect() {
     keepTaskResult,
     pullModelFlow,
     renderTasks,
+    resumeModelPull,
     startDevInstallSimulation,
     stopDevInstallSimulation,
     taskEnd,
     taskSet,
     tasks,
-  } = createInstallations({ ICON_X, renderModels, setTip, toast, uiConfirm });
+    updateOllamaFlow,
+  } = createInstallations({ ICON_X, formatBytes, renderModels, setTip, toast, uiConfirm });
   const { playingSpeech, speakText, startMic, ttsVolumePercent } = createVoice({
     autoGrow,
     draftKey,
     installVoiceFlow,
     installWhisperFlow,
     openModal,
+    refreshVoiceStatus,
     saveDraft,
     setSetting,
     toast,
@@ -701,9 +723,7 @@ export function connect() {
       r = { ok: false, error: errorMessage(e) };
     }
     if (r && r.ok) {
-      state.chats = await api().get_chats();
-      renderHistory();
-      renderSidebarChats();
+      await loadChats();
       toast(tr("Название изменено"));
     } else toast((r && r.error) || tr("Не удалось переименовать чат"));
   }
@@ -802,12 +822,12 @@ export function connect() {
     (menu.firstElementChild as HTMLElement).focus({ preventScroll: true });
   }
 
-  function toast(message: string) {
+  function toast(message: string, duration = 2800) {
     const el = $("toast");
     el.textContent = message;
     el.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => el.classList.remove("show"), 2800);
+    toastTimer = window.setTimeout(() => el.classList.remove("show"), duration);
   }
   let settingsTab = "general";
   function scrollArea(view: string) {
@@ -868,13 +888,14 @@ export function connect() {
     hideTip();
     if (switching && code) saveDraft();
     if (codeActive && (switching || name === "settings")) {
-      setSelection($("settingThinking"), state.settings.thinking_level || "medium");
       if (switching && !state.chatId && state.settings.model) setModelSelect(state.settings.model);
+      else void syncThinkingForModel($("modelSelect").value);
     }
     prepare?.();
     closeChatOptions();
     if (previous.view === "settings" && name !== "settings") clearUpdateStatus();
     codeActive = code;
+    if (switching) applyChatOptions();
     state.currentView = name;
     if ((previous.view === "chat") !== (name === "chat")) renderSidebarChats();
     const showCode = codeActive && name === "chat";
@@ -974,8 +995,15 @@ export function connect() {
     meter.setAttribute("aria-label", tr("Контекст") + " · " + detail);
     meter.hidden = false;
   }
-  function renderConversation(stage = "", error = "") {
+  function renderConversation(stage = "") {
     const pending = viewingGeneration();
+    const failure = state.chatErrors.get(state.chatId);
+    const error =
+      !pending && failure?.length === state.history.length
+        ? tr("Ошибка: {e}", { e: trb(failure.text) })
+        : "";
+    const showThinking = state.settings.show_thinking === true;
+    const hasLiveContent = Boolean(state.liveRaw || (showThinking && state.liveThinking));
     flushSync(() =>
       messagesRoot.render(
         <>
@@ -986,16 +1014,23 @@ export function connect() {
               message={m}
               index={i}
               actions={actions}
+              showThinking={showThinking}
             />
           ))}
           {(pending || error) && (
             <ChatMessage
               language={lang}
-              message={{ role: "assistant", content: state.liveRaw }}
+              message={{
+                role: "assistant",
+                content: state.liveRaw,
+                thinking: showThinking ? state.liveThinking : "",
+              }}
               animate
+              streaming={pending}
+              showThinking={showThinking}
               index={state.history.length}
               actions={actions}
-              stage={state.liveRaw ? "" : stage || tr("Думаю…")}
+              stage={hasLiveContent ? "" : stage || tr("Думаю…")}
               error={error}
             />
           )}
@@ -1188,9 +1223,7 @@ export function connect() {
       }
       if (r.deleted) {
         state.chatId = null;
-        state.chats = await api().get_chats();
-        renderSidebarChats();
-        renderHistory();
+        await loadChats();
       }
     }
     state.history = rest;
@@ -1201,6 +1234,26 @@ export function connect() {
     if (state.generating || state.sendPending) return;
     const m = state.history[index];
     if (!m || m.role !== "user") return;
+    /* sending the edited text replaces the rest of the chat, not just the reply to this message */
+    const later = state.history.slice(index + 1);
+    if (later.length > 1 || later[0]?.role === "user") {
+      const chatId = state.chatId;
+      const ok = await uiConfirm({
+        title: tr("Изменить сообщение?"),
+        message: tr(
+          "Сообщения после него будут удалены, когда вы отправите изменённый текст.",
+        ),
+        confirmText: tr("Изменить"),
+      });
+      if (
+        !ok ||
+        state.generating ||
+        state.sendPending ||
+        state.chatId !== chatId ||
+        !state.history[index]
+      )
+        return;
+    }
     if (state.editingMessage) cancelMessageEdit();
     state.editingMessage = {
       index,
@@ -1246,12 +1299,113 @@ export function connect() {
     const id = $("modelSelect").value;
     return TEST_MODELS.some((model) => model.id === id) ? "" : id;
   }
-  /* put a chat's own model into the picker; if it is gone (deleted) or unknown, fall back to the default one */
+  const modelThinkingCache = new Map<string, ModelThinkingInfo>();
+  let currentThinkingInfo: ModelThinkingInfo = FALLBACK_THINKING_INFO;
+  let thinkingRequestToken = 0;
+
+  /* Kernel Code always offers the same four levels; map whatever the model
+     declares (levels, xhigh, a plain on/off toggle, or nothing) onto them. */
+  function toCodeThinkingLevel(value: ThinkingValue | null | undefined): string {
+    if (value === true) return "max";
+    if (value === false) return "low";
+    switch (String(value ?? "").trim().toLowerCase()) {
+      case "low":
+      case "minimal":
+      case "off":
+      case "none":
+      case "false":
+        return "low";
+      case "high":
+        return "high";
+      case "xhigh":
+      case "max":
+      case "on":
+      case "true":
+        return "max";
+      default:
+        return "medium";
+    }
+  }
+
+  function applyThinkingOptions(modelId: string, info: ModelThinkingInfo) {
+    currentThinkingInfo = info;
+    const sel = $("settingThinking") as HTMLSelectElement;
+    const byModel = state.settings.thinking_by_model || {};
+    const saved = modelId ? byModel[modelId] : undefined;
+    const selected = resolveSelectedThinkingValue(
+      info,
+      saved,
+      state.settings.thinking_level,
+    );
+    const valueKey = toCodeThinkingLevel(
+      selected !== null ? selected : state.settings.thinking_level,
+    );
+    sel.replaceChildren();
+    for (const level of ["low", "medium", "high", "max"]) {
+      const opt = document.createElement("option");
+      opt.value = level;
+      opt.textContent = thinkingLabel(level);
+      sel.append(opt);
+    }
+    sel.value = valueKey;
+    sel.dispatchEvent(
+      new CustomEvent("thinking-options", {
+        detail: { info, valueKey },
+      }),
+    );
+    updateModelTrigger();
+  }
+
+  async function syncThinkingForModel(modelId: string) {
+    const id = String(modelId || "").trim();
+    const token = ++thinkingRequestToken;
+    if (!id || TEST_MODELS.some((m) => m.id === id)) {
+      applyThinkingOptions(id, FALLBACK_THINKING_INFO);
+      return;
+    }
+    const cached = modelThinkingCache.get(id);
+    if (cached) {
+      applyThinkingOptions(id, cached);
+      return;
+    }
+    try {
+      const bridge = api();
+      const raw =
+        typeof bridge.get_model_thinking === "function"
+          ? await bridge.get_model_thinking(id)
+          : FALLBACK_THINKING_INFO;
+      if (token !== thinkingRequestToken) return;
+      const info: ModelThinkingInfo =
+        raw && Array.isArray(raw.values) && raw.mode
+          ? raw
+          : FALLBACK_THINKING_INFO;
+      if (info.source !== "fallback") modelThinkingCache.set(id, info);
+      applyThinkingOptions(id, info);
+    } catch {
+      if (token !== thinkingRequestToken) return;
+      applyThinkingOptions(id, FALLBACK_THINKING_INFO);
+    }
+  }
+
+  /* put a chat's own model into the picker; if it is gone (deleted), say so and take the default one */
   function setModelSelect(id: string | undefined) {
     const select = $("modelSelect");
     const normalize = (value: string) => value.toLowerCase().replace(/:latest$/, "");
-    const selected = id && [...select.options].find((o) => normalize(o.value) === normalize(id));
-    setSelection(select, selected ? selected.value : select.options[1]?.value || "");
+    const find = (model: string | undefined) =>
+      model ? [...select.options].find((o) => normalize(o.value) === normalize(model)) : undefined;
+    const own = find(id);
+    const selected = own || find(state.settings.model) || select.options[1];
+    if (id && !own && selected && state.chatId)
+      toast(
+        tr("Модели {old}, выбранной в этом чате, больше нет. Вместо неё — {model}.", {
+          old: state.models.find((m) => m.id === id)?.name || id,
+          model: selected.text,
+        }),
+        6000,
+      );
+    const target = selected?.value || "";
+    setSelection(select, target);
+    void syncThinkingForModel(target);
   }
   function updateModelTrigger() {
     const select = $("modelSelect"),
@@ -1265,13 +1419,16 @@ export function connect() {
       : select.selectedOptions[0]?.textContent || tr("Выбрать модель");
     trigger.replaceChildren(label);
     if (!empty && select.value) {
-      const dot = document.createElement("i"),
-        level = document.createElement("span");
-      dot.setAttribute("aria-hidden", "true");
-      level.textContent =
+      const levelText =
         ($("settingThinking") as HTMLSelectElement).selectedOptions[0]
           ?.textContent || "";
-      trigger.append(dot, level);
+      if (levelText) {
+        const dot = document.createElement("i"),
+          level = document.createElement("span");
+        dot.setAttribute("aria-hidden", "true");
+        level.textContent = levelText;
+        trigger.append(dot, level);
+      }
     }
   }
   function closeChatOptions() {
@@ -1331,10 +1488,10 @@ export function connect() {
                 }),
             );
           else {
+            toast(tr("Модель удалена"));
             state.models = r.models;
             syncModelSelect();
             renderModels();
-            toast(tr("Модель удалена"));
           }
         } catch (e) {
           toast(
@@ -1354,6 +1511,11 @@ export function connect() {
             tr={tr}
             action={action}
             cancel={cancelModelPull}
+            searchOnline={(query, category, includeUncensored) =>
+              api().search_online_models(query, category, includeUncensored, 24)
+            }
+            loadQuants={(repoId) => api().get_online_model_quants(repoId)}
+            installOnline={(pullId) => void pullModelFlow(pullId)}
           />
         ) : (
           <div className="empty-state">
@@ -1415,7 +1577,8 @@ export function connect() {
         tr("Действия с чатом «{title}»", { title: name }),
       );
       dots.setAttribute("aria-haspopup", "menu");
-      dots.textContent = "•••";
+      dots.innerHTML =
+        '<svg class="ico dots-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/></svg>';
       dots.onclick = (e) => {
         e.stopPropagation();
         openChatMenu(dots, chat);
@@ -1479,7 +1642,7 @@ export function connect() {
     state.attachmentDrafts.delete(key);
     state.history = structuredClone(chat?.messages ?? []);
     setModelSelect(chat?.model || state.settings.model);
-    applyChatOptions(chat);
+    applyChatOptions();
     renderWelcome();
     deferComposerSwap(() => {
       renderAttachments();
@@ -1886,7 +2049,6 @@ export function connect() {
       renderWelcome();
     }
     beginGeneration(r);
-    state.lastUserText = text;
     if (!editing)
       try {
         localStorage.removeItem(draftKey(draftOwner));
@@ -1969,7 +2131,12 @@ export function connect() {
     /* the screen is touched only while the generating chat is the one on screen; the data itself is kept in state */
     const live = viewingGeneration();
     if (type === "chat_chunk") {
-      state.liveRaw = (state.liveRaw || "") + detail.text;
+      if (detail.thinking) {
+        state.liveThinking = (state.liveThinking || "") + detail.thinking;
+      }
+      if (detail.text) {
+        state.liveRaw = (state.liveRaw || "") + detail.text;
+      }
       if (live && !streamFrame)
         streamFrame = requestAnimationFrame(() => {
           streamFrame = 0;
@@ -1981,8 +2148,11 @@ export function connect() {
           if (follow) scroll.scrollTop = scroll.scrollHeight;
         });
     }
-    if (type === "chat_stage" && detail.reset_answer) state.liveRaw = "";
-    if (type === "chat_stage" && live && !state.liveRaw) {
+    if (type === "chat_stage" && detail.reset_answer) {
+      state.liveRaw = "";
+      state.liveThinking = "";
+    }
+    if (type === "chat_stage" && live && !state.liveRaw && !state.liveThinking) {
       renderConversation(trb(detail.stage) + "…");
     }
     if (type === "chat_done" || type === "chat_error") {
@@ -1992,6 +2162,8 @@ export function connect() {
     if (type === "chat_done") {
       const viewing = viewingGeneration();
       const answer = detail.answer || state.liveRaw || "";
+      const thinking = detail.thinking || state.liveThinking || "";
+      const thinking_elapsed = detail.thinking_elapsed;
       finishGeneration();
       if (detail.chat_deleted) {
         /* the chat was deleted while the model was answering: nothing was saved */
@@ -2007,11 +2179,24 @@ export function connect() {
             const saved = state.chats.find((c) => c.id === state.chatId);
             if (saved) state.history = structuredClone(saved.messages);
           } else if (!detail.stopped || answer) {
-            const {elapsed, context_tokens, context_limit, truncated, history_trimmed, context_exact} = detail;
-            state.history.push({ role: "assistant", content: answer, elapsed, context_tokens, context_limit,
-              truncated, history_trimmed, context_exact });
+            const {elapsed, context_tokens, context_limit, truncated, truncation_reason, history_trimmed, context_exact} = detail;
+            const entry: Message = {
+              role: "assistant",
+              content: answer,
+              elapsed,
+              context_tokens,
+              context_limit,
+              truncated,
+              truncation_reason,
+              history_trimmed,
+              context_exact,
+            };
+            if (thinking && state.settings.show_thinking === true) {
+              entry.thinking = thinking;
+              if (thinking_elapsed != null) entry.thinking_elapsed = thinking_elapsed;
+            }
+            state.history.push(entry);
           }
-          state.lastAnswer = state.history.at(-1)?.content || "";
           renderConversation();
         }
         if (detail.save_error)
@@ -2026,11 +2211,13 @@ export function connect() {
     if (type === "chat_error") {
       finishGeneration();
       const saved = state.chats.find((c) => c.id === detail.chat_id);
-      if (saved && state.chatId === saved.id) {
-        state.history = structuredClone(saved.messages);
-        renderWelcome();
-      } else if (live)
-        renderConversation("", tr("Ошибка: {e}", { e: trb(detail.error) }));
+      if (saved && live) state.history = structuredClone(saved.messages);
+      const { length } = saved?.messages || state.history;
+      state.chatErrors.set(detail.chat_id || state.chatId, {
+        length,
+        text: detail.error || "",
+      });
+      if (live) renderWelcome();
       setSendState(false);
       toast(detail.error || "");
     }
@@ -2112,13 +2299,12 @@ export function connect() {
     appearance.restore(state.bootstrap.appearance, s.theme || "dark");
     setSelection($("settingKeep"), s.keep_alive || "15 минут (по умолчанию)");
     setSelection($("settingLanguage"), s.language || "ru");
-    setSelection($("settingThinking"), s.thinking_level || "medium");
-    setSelection($("settingDictation"), String(s.dictation_max_seconds || 900));
+    applyThinkingOptions($("modelSelect").value, currentThinkingInfo);
+    setSelection($("settingDictation"), String(s.dictation_max_seconds));
     $("settingShowThinking").checked = s.show_thinking === true;
     setSelection($("settingPredict"), String(s.num_predict || 4096));
     $("settingSystemPrompt").value = s.system_prompt || "";
-    if (normalize)
-      applyChatOptions(state.chats.find((c) => c.id === state.chatId));
+    if (normalize) applyChatOptions();
     setSelection(
       $("settingVoiceQuality"),
       s.voice_quality || "Точнее (small, около 470 МБ)",
@@ -2155,6 +2341,26 @@ export function connect() {
       );
     $("appVersion").textContent = state.bootstrap.app.version;
     updateVoiceReadyText();
+    refreshOllamaInfo();
+  }
+  function refreshOllamaInfo() {
+    try {
+      const bridge = api();
+      if (typeof bridge.get_ollama_info !== "function") return;
+      bridge
+        .get_ollama_info()
+        .then((r) => {
+          if (!r.ok) return;
+          $("ollamaVersion").textContent =
+            r.version || (r.installed ? "—" : tr("не установлена"));
+          $("ollamaKind").textContent = r.managed
+            ? tr("Портативная версия Ollama, запущенная приложением.")
+            : tr("Системная версия Ollama");
+          $("openOllamaDownload").hidden = r.managed || !r.installed;
+          $("settingOllamaAutoupdate").checked = r.autoupdate !== false;
+        })
+        .catch(() => {});
+    } catch (_) {}
   }
   function renderDeveloperSettings() {
     const s = state.developerSettings || {};
@@ -2247,9 +2453,10 @@ export function connect() {
           return () => setPopup(null);
         });
       },
-      openTaskMenu(anchor, rename, remove) {
+      openTaskMenu(anchor, rename, clearHistory, remove) {
         toggleActionMenu(anchor, [
           menuItem(tr("Переименовать"), ICON_EDIT, "", rename),
+          menuItem(lang === "en" ? "Clear history" : "Очистить историю", ICON_X, "", clearHistory),
           menuItem(tr("Удалить"), ICON_TRASH, "danger", remove),
         ], floating?.menu.contains(anchor) ? { parent: floating, side: "right" } : { align: "right" });
       },
@@ -2347,6 +2554,18 @@ export function connect() {
     updateCheckSequence++;
     $("updateStatus").textContent = "";
   }
+  const newVersionText = (version: string) =>
+    tr(
+      "Доступна версия {v}. Установка обновления пока требует отдельной проверки.",
+      { v: version },
+    );
+  /* The check at startup is quiet: only a new version is worth a message. */
+  async function announceUpdate() {
+    try {
+      const r = await api().check_updates();
+      if (r.ok && r.update) toast(newVersionText(r.update.version), 10000);
+    } catch (_) {}
+  }
   function showSettingsTab(name: string, target?: Extract<Page, { view: "settings" }>) {
     settingsTab = name;
     if (name === "appearance") appearance.open(target);
@@ -2361,6 +2580,46 @@ export function connect() {
       );
     syncSegmented(true);
   }
+  let startupNotices: Promise<void> = Promise.resolve();
+  /* Files that could not be read at startup: say what is missing and where the original is. */
+  async function reportLoadProblems() {
+    const { load_problems = [], history_error } = required(state.bootstrap);
+    const notices = load_problems.map(
+      ({ what, copy, loaded, chats, messages }) => {
+        const original = tr("Исходный файл сохранён: {path}", { path: copy });
+        if (what !== "chats")
+          return {
+            title: tr("Файл настроек был повреждён"),
+            message: copy
+              ? tr("Настройки сброшены на обычные.") + " " + original
+              : tr(
+                  "Сделать его копию не удалось, поэтому новые настройки не сохраняются.",
+                ),
+          };
+        const lost =
+          chats || messages
+            ? tr(
+                "Не удалось прочитать чатов: {chats}, сообщений: {messages}.",
+                { chats, messages },
+              ) + " "
+            : "";
+        return {
+          title: tr("Файл истории был повреждён"),
+          message:
+            tr("Загружено чатов: {n}.", { n: loaded }) + " " + lost + original,
+        };
+      },
+    );
+    if (history_error)
+      notices.push({
+        title: tr("Файл истории не загружен"),
+        message: tr(
+          "Файл истории повреждён или недоступен. Запись отключена, чтобы сохранить исходные данные.",
+        ),
+      });
+    for (const notice of notices)
+      await uiConfirm({ ...notice, confirmText: tr("Понятно"), hideCancel: true });
+  }
   async function init() {
     try {
       if (!window.pywebview?.api) {
@@ -2371,6 +2630,8 @@ export function connect() {
       }
       state.bootstrap = await api().bootstrap();
       state.settings = state.bootstrap.settings || {};
+      /* the limit that Python checks: a missing or outdated value is replaced by its default */
+      state.settings.dictation_max_seconds = state.bootstrap.voice.dictation_seconds;
       state.developerSettings = state.bootstrap.developer_settings || {
         mock_mode: false,
         mock_failure: false,
@@ -2406,11 +2667,7 @@ export function connect() {
           state.bootstrap.model_catalog,
         );
       }
-      if (state.bootstrap.history_error) {
-        toast(
-          "Файл истории повреждён или недоступен. Запись отключена, чтобы сохранить исходные данные.",
-        );
-      }
+      startupNotices = reportLoadProblems();
       updateConnection();
       refreshConnection();
       if (!state.connectionPoll)
@@ -2423,11 +2680,12 @@ export function connect() {
         // A fresh install cannot chat without Ollama: offer it right away
         // instead of hiding the Install button on the Models page. Declining
         // ("Не сейчас") simply closes the dialog for this session.
-        void installOllamaFlow();
+        void startupNotices.then(() => installOllamaFlow());
       }
       applyMonitoring(true);
       applySidebarLabels(true);
       refreshStartupData();
+      if (state.settings.check_updates !== false) void announceUpdate();
       // Only the last workspace mode is remembered; every launch opens a new chat.
       if (state.settings.last_workspace === "kernel_code") {
         startCodeSessionFresh();
@@ -2453,9 +2711,25 @@ export function connect() {
     handleChatEvent("chat_error", e.detail),
   );
   window.addEventListener("history_changed", (e) => {
-    state.startupChatsUpdated = true;
-    state.chats = e.detail || [];
-    if (state.chatId && !state.generating && !state.editingMessage) {
+    state.historyEvents += 1;
+    /* Only the changed chat comes with its messages, the rest are already here. A chat that is missing
+       or outdated here is hidden until it is loaded: its next message would overwrite the saved ones. */
+    const known = new Map(state.chats.map((c) => [c.id, c]));
+    const chats = e.detail || [];
+    state.chats = chats.flatMap((c) => {
+      const old = known.get(c.id);
+      const messages =
+        c.messages || (old?.updated === c.updated ? old?.messages : undefined);
+      return messages ? [{ ...c, messages }] : [];
+    });
+    if (state.chats.length < chats.length) loadChats().catch(() => {});
+    /* while a message is being sent this event already contains it, and send() adds it itself */
+    if (
+      state.chatId &&
+      !state.generating &&
+      !state.sendPending &&
+      !state.editingMessage
+    ) {
       const c = state.chats.find((x) => x.id === state.chatId);
       if (c) state.history = structuredClone(c.messages || []);
     }
@@ -2525,8 +2799,7 @@ export function connect() {
     const d = e.detail;
     if (d.ok) {
       taskEnd("whisper", true);
-      if (state.bootstrap) state.bootstrap.voice.ready = true;
-      updateVoiceReadyText();
+      refreshVoiceStatus();
       toast(tr("Whisper установлен. Нажмите микрофон ещё раз."));
     } else taskEnd("whisper", false, trb(d.error));
   });
@@ -2580,21 +2853,32 @@ export function connect() {
       state: "run",
     });
   });
+  window.addEventListener("ollama_update_available", (e) => {
+    void startupNotices.then(() => updateOllamaFlow(e.detail, e.detail.model));
+  });
   window.addEventListener("setup_done", async (e) => {
     const d = e.detail;
+    if (d.ok && d.updated === false) {
+      taskEnd("ollama", true);
+      refreshOllamaInfo();
+      resumeModelPull(true);
+      return;
+    }
     if (d.ok) {
       taskEnd("ollama", true);
       if (state.bootstrap)
         state.bootstrap.ollama = { installed: true, running: true };
       $("installOllama").hidden = true;
       updateConnection();
-      toast(tr("Ollama установлена"));
+      toast(d.updated ? tr("Ollama обновлена") : tr("Ollama установлена"));
+      refreshOllamaInfo();
       try {
         state.models = await api().get_models();
         syncModelSelect();
         renderModels();
       } catch (_) {}
     } else taskEnd("ollama", false, trb(d.error));
+    resumeModelPull(d.ok);
   });
   document
     .querySelectorAll<HTMLElement>(".sidebar-nav [data-view]")
@@ -2640,6 +2924,7 @@ export function connect() {
   $("modelSelect").onchange = async () => {
     /* the choice belongs to the open chat and is remembered with it; in a new chat it is saved with the first message */
     const id = $("modelSelect").value;
+    void syncThinkingForModel(id);
     const chatId = state.chatId;
     if (id && !TEST_MODELS.some((m) => m.id === id)) void setSetting("model", id);
     if (!chatId || !id) return;
@@ -2722,8 +3007,9 @@ export function connect() {
       $("fileInput").value = "";
     }
   };
-  $("refreshModels").onclick = () =>
+  const refreshModelList = () =>
     runWithSpinner($("refreshModels"), async () => {
+      modelThinkingCache.clear();
       try {
         const r = await api().refresh_models();
         state.models = r.models;
@@ -2740,6 +3026,12 @@ export function connect() {
         );
       }
     });
+  $("refreshModels").onclick = refreshModelList;
+  $("chatModelRefresh").onclick = () => void refreshModelList();
+  $("addChatModel").onclick = () => {
+    closeChatOptions();
+    setView("models");
+  };
   $("installOllama").onclick = () => installOllamaFlow();
   $("customPull").onclick = async () => {
     const id = $("customModelName").value.trim();
@@ -2753,23 +3045,38 @@ export function connect() {
   function currentChatOptions(): ChatOptions {
     return readOptions($("settingCreativity").value, $("settingContext").value);
   }
-  function applyChatOptions(chat: Chat | null = null) {
-    const options = chat?.generation_options || (chat ? state.settings : {});
-    setSelection(
-      $("settingCreativity"),
-      options.creativity || "Сбалансированно",
-    );
-    setSelection(
+  /* An open chat has its own options. A new chat and Kernel Code use the saved settings. */
+  function applyChatOptions() {
+    const chat = codeActive ? null : state.chats.find((c) => c.id === state.chatId);
+    const options = chat?.generation_options || state.settings;
+    const auto = "Авто (по умолчанию)";
+    const choose = (select: HTMLSelectElement, value: string | undefined, fallback: string) =>
+      setSelection(select, value && [...select.options].some((o) => o.value === value) ? value : fallback);
+    choose($("settingCreativity"), options.creativity, "Сбалансированно");
+    choose(
       $("settingContext"),
-      options.context_mode === "max" ? "max" : options.num_ctx_label || "Авто (по умолчанию)",
+      options.context_mode === "max" ? "max" : options.context_mode === "auto" ? auto : options.num_ctx_label,
+      auto,
     );
     syncSegmented(true);
   }
   let chatOptionsWrite = Promise.resolve();
   function saveChatOptions() {
-    const id = state.chatId,
+    const id = codeActive ? null : state.chatId,
       options = currentChatOptions();
-    if (!id) return;
+    if (!id) {
+      const { creativity, num_ctx_label } = options;
+      const context_mode =
+        options.context_mode || (num_ctx_label === "Авто (по умолчанию)" ? "auto" : "manual");
+      void Promise.all([
+        setSetting("creativity", creativity),
+        setSetting("num_ctx_label", num_ctx_label),
+        setSetting("context_mode", context_mode),
+      ]).then((saved) => {
+        if (saved.includes(false)) applyChatOptions();
+      });
+      return;
+    }
     chatOptionsWrite = chatOptionsWrite
       .then(async () => {
         const result = await api().set_chat_options(id, options);
@@ -2779,22 +3086,39 @@ export function connect() {
       })
       .catch((e) => {
         toast(String(e));
-        if (state.chatId === id)
-          applyChatOptions(state.chats.find((c) => c.id === id));
+        if (state.chatId === id) applyChatOptions();
       });
   }
   $("settingThinking").onchange = () => {
-    setSetting("thinking_level", $("settingThinking").value as Settings["thinking_level"]);
+    const rawKey = $("settingThinking").value;
+    const parsed = parseThinkingValueKey(rawKey);
+    const modelId = $("modelSelect").value;
+    if (modelId && !TEST_MODELS.some((m) => m.id === modelId)) {
+      const nextByModel = { ...(state.settings.thinking_by_model || {}), [modelId]: parsed };
+      void setSetting("thinking_by_model", nextByModel);
+    }
+    if (
+      typeof parsed === "string" &&
+      ["low", "medium", "high", "xhigh", "max"].includes(parsed)
+    ) {
+      void setSetting("thinking_level", parsed as Settings["thinking_level"]);
+    }
     updateModelTrigger();
   };
   $("settingDictation").onchange = () => setSetting("dictation_max_seconds", Number($("settingDictation").value));
-  $("settingShowThinking").onchange = () => setSetting("show_thinking", $("settingShowThinking").checked);
+  $("settingShowThinking").onchange = () => {
+    void setSetting("show_thinking", $("settingShowThinking").checked);
+    renderConversation();
+  };
   $("settingPredict").onchange = () => setSetting("num_predict", Number($("settingPredict").value));
   $("settingSystemPrompt").onchange = () => setSetting("system_prompt", $("settingSystemPrompt").value);
   $("settingContext").onchange = saveChatOptions;
   $("settingCreativity").onchange = saveChatOptions;
-  $("settingVoiceQuality").onchange = () =>
-    setSetting("voice_quality", $("settingVoiceQuality").value);
+  $("settingVoiceQuality").onchange = async () => {
+    await setSetting("voice_quality", $("settingVoiceQuality").value);
+    /* every quality has its own model, which may not be downloaded yet */
+    refreshVoiceStatus();
+  };
   $("settingVoiceLang").onchange = () =>
     setSetting("voice_lang", $("settingVoiceLang").value);
   $("settingTtsVoice").onchange = () =>
@@ -2827,6 +3151,44 @@ export function connect() {
       toast(tr("Не удалось выполнить действие: {e}", { e: errorMessage(e) }));
     }
   };
+  $("settingOllamaAutoupdate").onchange = () =>
+    setSetting("ollama_autoupdate", $("settingOllamaAutoupdate").checked);
+  $("openOllamaDownload").onclick = async () => {
+    try {
+      const r = await api().open_ollama_download_page();
+      if (!r.ok) toast(r.error || "");
+    } catch (e) {
+      toast(
+        tr("Не удалось выполнить действие: {e}", { e: errorMessage(e) }),
+      );
+    }
+  };
+  $("checkOllamaUpdate").onclick = async () => {
+    const note = $("ollamaUpdateStatus");
+    const button = $("checkOllamaUpdate");
+    note.textContent = tr("Проверяю обновление Ollama…");
+    button.disabled = true;
+    try {
+      const r = await api().check_ollama_update();
+      refreshOllamaInfo();
+      if (!r.ok) note.textContent = trb(r.error);
+      else if (r.busy)
+        note.textContent = tr("Обновление Ollama уже выполняется.");
+      else if (!r.update_available)
+        note.textContent = tr("У вас актуальная версия Ollama.");
+      else {
+        note.textContent = tr("Доступна версия Ollama {v}.", { v: r.latest });
+        /* from here on the progress card shows what is going on */
+        if (await updateOllamaFlow(r)) note.textContent = "";
+      }
+    } catch (e) {
+      note.textContent = tr("Не удалось выполнить действие: {e}", {
+        e: errorMessage(e),
+      });
+    } finally {
+      button.disabled = false;
+    }
+  };
   $("checkUpdates").onclick = async () => {
     clearUpdateStatus();
     const request = updateCheckSequence;
@@ -2835,10 +3197,7 @@ export function connect() {
       const r = await api().check_updates();
       message = r.ok
         ? r.update
-          ? tr(
-              "Доступна версия {v}. Установка обновления пока требует отдельной проверки.",
-              { v: r.update.version },
-            )
+          ? newVersionText(r.update.version)
           : tr("У вас актуальная версия.")
         : tr("Ошибка: {e}", { e: trb(r.error) });
     } catch (e) {
@@ -3093,13 +3452,6 @@ export function connect() {
     menuClass: "model-menu",
     align: "right",
     model: true,
-    footer: {
-      label: tr("＋ Добавить модель"),
-      action: () => {
-        closeChatOptions();
-        setView("models");
-      },
-    },
   });
   $("modelTrigger").onclick = () => {
     if (!modelChoices().length) {

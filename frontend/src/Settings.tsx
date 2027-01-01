@@ -13,26 +13,48 @@ export function Settings() {
           <div className="settings-layout">
             <nav className="settings-tabs" aria-label="Разделы настроек">
               <Button className="settings-tab active" data-tab="general">
-                <span>◐</span>Основные
+                <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <use href="#sliders-horizontal" />
+                </svg>
+                Основные
               </Button>
               <Button
                 className="settings-tab"
                 type="button"
                 data-tab="appearance"
               >
-                <span>✦</span>Кастомизация
+                <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <use href="#palette" />
+                </svg>
+                Кастомизация
               </Button>
               <Button className="settings-tab" data-tab="model">
-                <span>▤</span>Модель
+                <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <use href="#layers" />
+                </svg>
+                Модель
               </Button>
               <Button className="settings-tab" data-tab="voice">
-                <span>♩</span>Голос
+                <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <path d="M12 19v3" />
+                </svg>
+                Голос
               </Button>
               <Button className="settings-tab" data-tab="about">
-                <span>↻</span>О приложении
+                <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 16v-4" />
+                  <path d="M12 8h.01" />
+                </svg>
+                О приложении
               </Button>
               <Button className="settings-tab" data-tab="developer">
-                <span>⌘</span>Для разработчиков
+                <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
+                  <use href="#mode-code" />
+                </svg>
+                Для разработчиков
               </Button>
             </nav>
             <div className="settings-panels">
@@ -308,8 +330,9 @@ export function Settings() {
                       <div className="set-text">
                         <h4>Лимит ответа в токенах</h4>
                         <p>
-                          Максимальная длина ответа. Модель учитывает этот лимит
-                          при генерации.
+                          Максимальная длина ответа. Ответ занимает не больше
+                          половины длины контекста, поэтому большие значения
+                          работают только с большим контекстом.
                         </p>
                       </div>
                       <div className="set-control">
@@ -339,6 +362,11 @@ export function Settings() {
                       />
                     </label>
                   </div>
+                  <p className="set-note">
+                    Если открыт чат, стиль и длина контекста меняются только в
+                    нём. Без открытого чата они сохраняются для всех новых
+                    чатов, а длина контекста — ещё и для Kernel Code.
+                  </p>
                 </section>
                 <section className="set-section">
                   <h2>Оперативная память</h2>
@@ -511,6 +539,55 @@ export function Settings() {
                     </div>
                   </div>
                   <p className="set-note" id="updateStatus"></p>
+                </section>
+                <section className="set-section">
+                  <h2>Ollama</h2>
+                  <div className="set-group">
+                    <div className="set-row">
+                      <div className="set-text">
+                        <h4>
+                          Версия <span id="ollamaVersion">—</span>
+                        </h4>
+                        <p>
+                          <span id="ollamaKind">
+                            Портативная версия Ollama, запущенная приложением.
+                          </span>
+                        </p>
+                      </div>
+                      <div className="set-control">
+                        <Button
+                          className="set-button"
+                          id="openOllamaDownload"
+                          hidden
+                        >
+                          Обновить вручную
+                        </Button>
+                        <Button className="set-button" id="checkOllamaUpdate">
+                          Проверить обновление
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="set-row">
+                      <div className="set-text">
+                        <h4>Проверять обновления Ollama</h4>
+                        <p>
+                          Раз в сутки и когда модели нужна более новая версия.
+                          Перед скачиванием программа спросит.
+                        </p>
+                      </div>
+                      <div className="set-control">
+                        <label className="switch">
+                          <input
+                            type="checkbox"
+                            id="settingOllamaAutoupdate"
+                            aria-label="Проверять обновления Ollama"
+                          />
+                          <span></span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                  <p className="set-note" id="ollamaUpdateStatus"></p>
                 </section>
                 <section className="set-section">
                   <h2>Журнал ошибок</h2>

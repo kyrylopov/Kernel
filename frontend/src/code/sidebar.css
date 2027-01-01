@@ -13,7 +13,8 @@
   overflow-y: auto;
 }
 :is(#codeSidebarSlot, .kc-popup) .sidebar-chats-heading {
-  text-transform: uppercase;
+  text-transform: none;
+  letter-spacing: 0;
 }
 :is(#codeSidebarSlot, .kc-popup) .sidebar-chat-list {
   min-height: 48px;

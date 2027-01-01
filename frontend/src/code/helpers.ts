@@ -1,5 +1,5 @@
 import { lang, tr } from "../i18n";
-import { formatDuration } from "../duration";
+import { formatDuration, formatDurationWords } from "../duration";
 import type { CodeModel, Reply } from "./codeApi";
 
 export const t = (ru: string, en: string) => (lang === "en" ? en : tr(ru));
@@ -44,3 +44,4 @@ export const size = (n: number) =>
       ? Math.ceil(n / 1024) + t(" КБ", " KB")
       : n + t(" Б", " B");
 export const duration = (s: number) => formatDuration(s);
+export const durationWords = (s: number) => formatDurationWords(s);

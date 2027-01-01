@@ -2,6 +2,7 @@ import json
 import threading
 from pathlib import Path
 from backend.storage import appearance_store
+from backend.services import hf_catalog
 from backend import core
 
 
@@ -104,6 +105,7 @@ class Catalog:
         ollama_installed = bool(core.find_ollama()) and not force_offline
         if ollama_installed and not force_offline:
             threading.Thread(target=core.start_ollama, daemon=True).start()
+        self._schedule_ollama_update_check()
         return {
             "app": {"name": "Kernel AI", "version": core.APP_VERSION},
             "developer_build": True,
@@ -114,6 +116,7 @@ class Catalog:
             # the first frame so it cannot delay painting the main window.
             "chats": [],
             "history_error": self.chat_load_error,
+            "load_problems": self.load_problems,
             # Do not wait on Ollama's HTTP API while the window is booting.
             # Unknown (None) avoids claiming that models are missing before
             # Ollama finishes starting; the real list is loaded asynchronously.
@@ -131,7 +134,8 @@ class Catalog:
                 # Recursive engine lookup is deferred until the interface is visible.
                 "ready": False,
                 "quality": self.settings.get("voice_quality", core.WHISPER_DEFAULT_QUALITY),
-                "language": self.settings.get("voice_lang", "Русский")
+                "language": self.settings.get("voice_lang", "Русский"),
+                "dictation_seconds": core.normalize_dictation_limit(self.settings.get("dictation_max_seconds"))
             },
             "tts": {
                 "voices": list(core.TTS_VOICES.keys()),
@@ -140,19 +144,63 @@ class Catalog:
             "metrics": {}
         }
 
+    def get_model_thinking(self, model):
+        """Return declared thinking options/default for a model, with safe fallback."""
+        model = str(model or "").strip()
+        if not model:
+            return core.normalize_model_thinking_options(None, set())
+        if self.developer_settings.get("mock_mode") is True:
+            return core.normalize_model_thinking_options(
+                {"values": ["low", "medium", "high", "xhigh"], "default": "high"},
+                {"completion", "thinking"},
+            )
+        if self.developer_settings.get("force_offline") is True:
+            return core.normalize_model_thinking_options(None, None)
+        options = core.model_thinking_options(model)
+        capabilities = core.model_capabilities(model)
+        return core.normalize_model_thinking_options(options, capabilities)
+
     def get_models(self):
         return self._all_models()
 
     def refresh_models(self):
         """Re-read models.json and ask Ollama what is installed right now (the "Обновить" button)."""
+        core.forget_model_info()
         catalog = self._load_catalog()
         # If the file became unreadable, keep the list we already have instead of emptying the tab.
         if catalog or not self.models:
             self.models = catalog
         return {"ok": self.catalog_error is None, "error": self.catalog_error, "models": self._all_models()}
 
+    def search_online_models(self, query="", category="popular", include_uncensored=True, limit=24):
+        """Search live GGUF models on Hugging Face."""
+        if self.developer_settings.get("force_offline") is True:
+            return {"ok": False, "error": "Включён автономный режим разработчика.", "models": []}
+        try:
+            models = hf_catalog.search_hf_models(
+                query=query,
+                category=category,
+                include_uncensored=bool(include_uncensored),
+                limit=limit,
+            )
+            return {"ok": True, "models": models}
+        except Exception as exc:
+            core.log_error("онлайн-поиск моделей Hugging Face", exc)
+            return {"ok": False, "error": f"Не удалось загрузить каталог Hugging Face: {exc}", "models": []}
+
+    def get_online_model_quants(self, repo_id):
+        """Fetch available GGUF quantizations and sizes for a Hugging Face repository."""
+        if self.developer_settings.get("force_offline") is True:
+            return {"ok": False, "error": "Включён автономный режим разработчика.", "quants": []}
+        try:
+            data = hf_catalog.get_hf_model_quants(repo_id)
+            return {"ok": True, **data}
+        except Exception as exc:
+            core.log_error("получение квантизаций Hugging Face", exc)
+            return {"ok": False, "error": f"Не удалось загрузить список квантизаций: {exc}", "quants": []}
+
     def get_voice_status(self):
-        return {"ready": self._voice_ready()}
+        return self._voice_status()
 
     def get_connection_status(self):
         """Return fresh installed/running state; these can change while the UI is open."""
@@ -175,20 +223,23 @@ class Catalog:
     def update_setting(self, key, value):
         allowed = {
             "theme", "keep_alive", "num_ctx_label", "creativity", "tts_voice", "tts_volume",
-            "voice_quality", "voice_lang", "check_updates", "metrics", "monitoring",
+            "voice_quality", "voice_lang", "check_updates", "ollama_autoupdate", "metrics", "monitoring",
             "sidebar_width", "sidebar_collapsed", "language", "mic_consent", "sidebar_labels"
         }
         validators = {
             "model": lambda v: isinstance(v, str) and len(v) <= 256,
             "context_mode": lambda v: v in ("auto", "manual", "max"),
             "num_ctx_label": lambda v: isinstance(v, str) and v in core.CTX_OPTIONS,
+            "creativity": lambda v: isinstance(v, str) and v in core.CREATIVITY,
             "thinking_level": lambda v: v in core.THINKING_LEVELS,
+            "thinking_by_model": core.valid_thinking_by_model,
             "show_thinking": lambda v: type(v) is bool,
             "num_predict": lambda v: type(v) is int and 256 <= v <= 65536,
             "system_prompt": lambda v: isinstance(v, str) and len(v) <= 16000,
             "last_workspace": lambda v: v in ("kernel_ai", "kernel_code"),
             "dictation_max_seconds": lambda v: type(v) is int and v in core.DICTATION_LIMITS,
             "mic_consent": lambda v: type(v) is bool,
+            "ollama_autoupdate": lambda v: type(v) is bool,
         }
         if not isinstance(key, str) or (key in validators and not validators[key](value)):
             return {"ok": False, "error": "Недопустимое значение настройки"}

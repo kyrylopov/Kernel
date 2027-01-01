@@ -14,7 +14,7 @@ import { ProjectSidebar, type CodeSidebarActions } from "./ProjectSidebar";
 import { ProjectPanel } from "./ProjectPanel";
 import { ApprovalDialog, ContextMeter, TaskTimeline } from "./Timeline";
 import { TerminalPanel } from "./TerminalPanel";
-import { Tool } from "./controls";
+import { Icon, Tool } from "./controls";
 import { readPref, savePref, t } from "./helpers";
 
 type Tab = "files" | "changes";
@@ -38,7 +38,7 @@ export type CodeUI = {
 };
 type Props = { active: boolean; foreground: boolean; language?: string; ui: CodeUI };
 export function CodeWorkspace({ active, foreground, language, ui }: Props) {
-  const [s] = useState(() => new CodeSession());
+  const [s] = useState(() => new CodeSession(ui.sidebar.uiConfirm));
   const [drag, setDrag] = useState(false);
   const [panel, setPanel] = useState<Tab>("files");
   const [panelOpen, setPanelOpen] = useState<boolean | undefined>(() =>
@@ -89,6 +89,8 @@ export function CodeWorkspace({ active, foreground, language, ui }: Props) {
     : t("Развернуть правую панель", "Expand right panel");
   const summaryLabel = t("Сводка", "Summary");
   const terminalLabel = t("Терминал", "Terminal");
+  const readOnlyLabel = t("Только чтение", "Read-only");
+  const modelError = !s.offline && !s.mock && s.capabilityError;
   function acceptsDrop(target: EventTarget | null) {
     // React events from the sidebar and menu portals also reach this section.
     return (
@@ -137,6 +139,24 @@ export function CodeWorkspace({ active, foreground, language, ui }: Props) {
         })()}
       <div className="kc-body">
         <div className="kc-tools" role="group" aria-label="Kernel Code">
+          {s.project && (
+            <Button
+              className="sb-toggle kc-access"
+              id="codeReadOnly"
+              aria-label={readOnlyLabel}
+              aria-pressed={s.readOnly}
+              data-tip={s.readOnly
+                ? t("Разрешить правки и команды", "Allow edits and commands")
+                : t("Вернуться к режиму чтения", "Return to read-only mode")}
+              data-tip-pos="bottom"
+              data-tip-always
+              disabled={!s.canToggleReadOnly}
+              onClick={() => s.toggleReadOnly()}
+            >
+              <Icon name={s.readOnly ? "lock" : "code"} />
+              {s.readOnly ? readOnlyLabel : t("Правки включены", "Edits enabled")}
+            </Button>
+          )}
           <Button
             className="sb-toggle"
             id="codeSummary"
@@ -182,23 +202,25 @@ export function CodeWorkspace({ active, foreground, language, ui }: Props) {
           />
         </div>
         <div className="kc-main">
-          {s.error && (
+          {(s.error || modelError) && (
             <div className="kc-warning" role="alert">
-              <span>{s.error}</span>
-              {!s.ready && (
+              <span>{s.error || modelError}</span>
+              {(!s.ready || (!s.error && modelError)) && (
                 <Button
                   className="set-button"
-                  disabled={s.locked}
-                  onClick={() => s.open()}
+                  disabled={s.blocked || !!s.run || s.refreshing}
+                  onClick={() => s.ready ? s.refreshModels() : s.open()}
                 >
                   {t("Повторить", "Retry")}
                 </Button>
               )}
-              <Tool
-                label={t("Закрыть", "Close")}
-                icon="close"
-                onClick={() => s.report("")}
-              />
+              {s.error && (
+                <Tool
+                  label={t("Закрыть", "Close")}
+                  icon="close"
+                  onClick={() => s.report("")}
+                />
+              )}
             </div>
           )}
           {s.run && s.run.task !== s.task && (

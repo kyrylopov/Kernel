@@ -255,7 +255,7 @@ export function createSidebar({
     const head = document.createElement("div");
     head.className = "sidebar-chats-heading";
     const ht = document.createElement("span");
-    ht.textContent = tr("ВАШИ ЧАТЫ");
+    ht.textContent = tr("Ваши чаты");
     head.append(ht);
     menu.append(head);
     const list = document.createElement("div");
@@ -296,7 +296,8 @@ export function createSidebar({
         tr("Действия с чатом «{title}»", { title }),
       );
       dots.setAttribute("aria-haspopup", "menu");
-      dots.textContent = "•••";
+      dots.innerHTML =
+        '<svg class="ico dots-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/></svg>';
       dots.onclick = (e) => {
         e.stopPropagation();
         openChatMenu(dots, chat);

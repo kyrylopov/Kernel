@@ -23,6 +23,7 @@ from backend.services.code.project_fs import (
     IGNORED_DIRS, MAX_VIEW_BYTES, ProjectFS, checked_bytes, checked_stat,
     decode_text, exact_child, relative_name,
 )
+from backend.storage import code_backup
 from backend.storage.code_store import PROFILE_LOCK
 
 MAX_BACKUP = 512 * 1024**2
@@ -57,7 +58,7 @@ def _file_snapshot(raw):
     return Snapshot(hashlib.sha256(raw).hexdigest(), len(raw), 1)
 
 
-def _snapshot(path, *, copy_to=None, stop=None):
+def _snapshot(path, *, copy_to=None, stop=None, encrypt=None, decrypt=None):
     """Fingerprint a file or a complete tree, optionally copying the same bytes.
 
     For destructive operations fail closed on *any* unreadable or excluded node.
@@ -96,24 +97,24 @@ def _snapshot(path, *, copy_to=None, stop=None):
             pending.extend(((f"{rel}/{n}" if rel else n), source / n) for n in names)
             file_hash = None
         else:
-            if current.st_size + total > MAX_BACKUP:
+            if decrypt is None and current.st_size + total > MAX_BACKUP:
                 raise ValueError("Слишком большой объём для резервной копии.")
             digest = hashlib.sha256()
             written = 0
             with source.open("rb") as stream, (target.open("xb") if target else nullcontext()) as out:
                 _require(os.path.samestat(current, os.fstat(stream.fileno())))
-                while block := stream.read(1024**2):
+                for index, block in enumerate(code_backup.blocks(stream, decrypt, rel)):
                     _cancelled(stop)
                     written += len(block)
                     if total + written > MAX_BACKUP:
                         raise ValueError("Превышен лимит резервной копии.")
                     digest.update(block)
                     if out:
-                        out.write(block)
+                        code_backup.write_block(out, block, encrypt, rel, index)
+                _require(stream.tell() == current.st_size)
                 if out:
                     out.flush()
                     os.fsync(out.fileno())
-            _require(written == current.st_size)
             if target and os.name != "nt":
                 target.chmod(stat.S_IMODE(current.st_mode) & 0o777)
             total += written
@@ -245,6 +246,7 @@ class Changes:
         self.fs.check_root()
         project = self.store.get_project(self.project_id)
         _require(project and self.fs.identity == project["identity"])
+        _require(self.fs.policy_id == ProjectFS(project["path"]).policy_id)
         task = self.store.get_task(self.project_id, self.task_id)
         if not task:
             raise ValueError("Задача не найдена.")
@@ -268,6 +270,9 @@ class Changes:
                 _require((kind == "rename") == bool(change.get("new_path")))
                 _require(kind != "rename" or change["before_hash"] == change["after_hash"])
                 _require(kind != "mkdir" or change["after_hash"] == EMPTY_DIR.digest)
+                self.fs.check_mutation(relative_name(change["path"]))
+                if change.get("new_path"):
+                    self.fs.check_mutation(relative_name(change["new_path"]))
                 target = self.fs.resolve(relative_name(change.get("new_path") or change["path"]))
                 parents = change.get("parents")
                 _require(isinstance(parents, list))
@@ -281,12 +286,24 @@ class Changes:
             side = "before"
         return self.store.backup_path(self.project_id, self.task_id, change["id"], side)
 
+    def _scope(self, change, side):
+        return code_backup.context(self.project_id, self.task_id, change, side)
+
+    def _backup_bytes(self, change, side, path):
+        if path is None:
+            return b""
+        # Bounded by the viewer's plaintext limit, with room for DPAPI framing.
+        raw = checked_bytes(path, 2 * MAX_VIEW_BYTES)
+        plain = code_backup.decode_bytes(raw, self._scope(change, side), MAX_VIEW_BYTES)
+        _require(_file_snapshot(plain).digest == change[side + "_hash"])
+        return plain
+
     def _verified(self, change, side, stop=None):
         expected = change[side + "_hash"]
         if not expected:
             return None
         backup = self._backup(change, side)
-        if _snapshot(backup, stop=stop).digest != expected:
+        if _snapshot(backup, stop=stop, decrypt=self._scope(change, side)).digest != expected:
             raise RuntimeError("Резервная копия отсутствует или повреждена. Операция отменена.")
         return backup
 
@@ -330,6 +347,7 @@ class Changes:
             raise ValueError("Неизвестная операция с файлами.")
         self._task()
         rel = relative_name(args["path"])
+        self.fs.check_mutation(rel)
         source = self.fs.resolve(rel)
         before = _snapshot(source)
         destination = source
@@ -365,6 +383,7 @@ class Changes:
             raise FileNotFoundError(rel)
         elif tool == "rename_path":
             new_rel = relative_name(args["new_path"])
+            self.fs.check_mutation(new_rel)
             destination = self.fs.resolve(new_rel)
             if destination.exists() or source in destination.parents:
                 raise FileExistsError("Путь назначения занят или находится внутри исходного каталога.")
@@ -402,8 +421,8 @@ class Changes:
             return f"Изменение каталога {change['path']}."
         try:
             return _text_diff(change["path"], change["path"],
-                              checked_bytes(old, MAX_VIEW_BYTES) if old else b"",
-                              checked_bytes(new, MAX_VIEW_BYTES) if new else b"")[0] or "Пустой файл."
+                              self._backup_bytes(change, "before", old),
+                              self._backup_bytes(change, "after", new))[0] or "Пустой файл."
         except ValueError:
             return "Двоичный или слишком большой файл."
 
@@ -442,13 +461,16 @@ class Changes:
     def _record(self, task, plan, raw, stop):
         change = {key: value for key, value in plan.items() if key != "diff"}
         change.update(state="prepared", ts=time.time(), reverted=False, backup=None)
+        if os.name == "nt":
+            change["backup_format"] = code_backup.FORMAT
         folder = self.store.change_folder(self.project_id, self.task_id, change["id"])
         folder.mkdir(parents=True, exist_ok=False)
         if change["before_exists"]:
             backup = self._backup(change, "before")
             backup.parent.mkdir(parents=True, exist_ok=True)
             src = self.fs.resolve(change["path"], must_exist=True)
-            _require(_snapshot(src, copy_to=backup, stop=stop).digest == change["before_hash"])
+            _require(_snapshot(src, copy_to=backup, stop=stop,
+                               encrypt=self._scope(change, "before")).digest == change["before_hash"])
             change["backup"] = backup.relative_to(folder).as_posix()
             self._verified(change, "before", stop)
         if raw is not None or change["kind"] == "mkdir":
@@ -456,7 +478,7 @@ class Changes:
             after.parent.mkdir(parents=True, exist_ok=True)
             if raw is not None:
                 with after.open("xb") as out:
-                    out.write(raw)
+                    code_backup.write_bytes(out, raw, self._scope(change, "after"))
                     out.flush()
                     os.fsync(out.fileno())
             else:
@@ -487,8 +509,7 @@ class Changes:
             _publish(original, target)
         elif kind == "write" or (kind == "create" and not undo):
             if undo:
-                raw = checked_bytes(self._verified(change, "before", stop), MAX_VIEW_BYTES)
-                _require(_file_snapshot(raw).digest == change["before_hash"])
+                raw = self._backup_bytes(change, "before", self._verified(change, "before", stop))
             _stage_write(source, raw, change["after_hash" if undo else "before_hash"], stop)
         elif kind == "mkdir" and not undo:
             source.mkdir()
@@ -497,7 +518,8 @@ class Changes:
             backup = self._verified(change, "before", stop)
             with tempfile.TemporaryDirectory(dir=source.parent) as temp:
                 staged = Path(temp) / "restored"
-                _require(_snapshot(backup, copy_to=staged, stop=stop).digest == change["before_hash"])
+                _require(_snapshot(backup, copy_to=staged, stop=stop,
+                                   decrypt=self._scope(change, "before")).digest == change["before_hash"])
                 _require(_snapshot(staged, stop=stop).digest == change["before_hash"])
                 _cancelled(stop)
                 _publish(staged, source)

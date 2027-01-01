@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import threading
 import urllib.error
 import uuid
 
 from backend import core
+from .confidential import clean_code
+from . import local_model
 
 MAX_LINE = 2 * 1024**2
 MAX_ANSWER = 2 * 1024**2
@@ -16,7 +19,8 @@ MAX_ARGUMENTS = 200_000
 # A cancelled request may still be waiting for HTTP headers inside urllib.
 # Bound those outstanding requests as well as requests for currently live runs.
 _REQUEST_SLOTS = threading.BoundedSemaphore(8)
-STEP_LIMIT = {"low": 6, "medium": 10, "high": 16, "max": 24}
+STEP_LIMIT = {"low": 6, "medium": 10, "high": 16, "xhigh": 20, "max": 24}
+MAX_MISTAKES = 3  # rejected answers in a row
 TOOLS = [
     {"type": "function", "function": {
         "name": "list_files", "description": "List files and folders inside the project (relative path, small depth).",
@@ -58,15 +62,15 @@ TOOLS = [
             "path": {"type": "string"}, "new_path": {"type": "string"}},
             "required": ["path", "new_path"]}}},
     {"type": "function", "function": {
-        "name": "run_command", "description": "Run a PowerShell command in the project root and WAIT for it (build, tests, install dependencies). The result includes the real exit code; stderr is diagnostics, not automatically a failure.",
+        "name": "run_command", "description": "Run a PowerShell command in the project root and WAIT for it (offline builds or tests in a disposable copy). The result includes the real exit code; stderr is diagnostics, not automatically a failure.",
         "parameters": {"type": "object", "properties": {
             "command": {"type": "string"},
             "timeout_seconds": {"type": "integer", "description": "Optional timeout, 5-900 seconds"}},
             "required": ["command"]}}},
     {"type": "function", "function": {
-        "name": "launch_program", "description": "Start a program from the project in the background (Python GUI, HTML page, executable). Returns only confirmed facts: the process was created or it exited with a code. Report a visible window only if the launch result confirms one.",
+        "name": "launch_program", "description": "Start a program from the project in the background (Python, Windows script, executable, in an isolated copy without network access). Returns only confirmed facts: the process was created or it exited with a code. Report a visible window only if the launch result confirms one.",
         "parameters": {"type": "object", "properties": {
-            "path": {"type": "string", "description": "Project-relative file: .py, .html, .exe, .bat, .cmd or .ps1"},
+            "path": {"type": "string", "description": "Project-relative file: .py, .exe, .bat, .cmd or .ps1"},
             "args": {"type": "string", "description": "Optional command-line arguments"}},
             "required": ["path"]}}},
     {"type": "function", "function": {
@@ -84,6 +88,7 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {}}}},
 ]
 
+READ_ONLY_TOOLS = frozenset({"list_files", "read_file", "search_code", "project_info", "list_processes"})
 SCHEMAS = {spec["function"]["name"]: spec["function"]["parameters"] for spec in TOOLS}
 for schema in SCHEMAS.values():
     schema["additionalProperties"] = False
@@ -97,6 +102,7 @@ Read a complete file before editing. Prefer a small exact edit. Changes and proc
 explicit approval from the user. Never work around a refusal. Verify edits when appropriate,
 judge commands by the reported status and exit code, and report unverified steps honestly.
 Do not claim actions, checks, or windows that tools have not confirmed. End with a short report.
+Programs and commands run offline in disposable project copies. Their writes do not persist.
 Use native tools. If unavailable, return ONLY one JSON object with fields tool, args, token.
 The token must be the current action token. Never quote an action in the final answer.
 """
@@ -106,8 +112,12 @@ class InvalidStream(ValueError):
     pass
 
 
-def model_key(name):
-    return str(name or "").strip().lower().removesuffix(":latest")
+class ModelMistake(InvalidStream):
+    """The model broke the rules of the protocol. Nothing was executed, so it may try again."""
+
+    def __init__(self, message, answer=""):
+        super().__init__(message)
+        self.answer = answer
 
 
 def short(text, limit):
@@ -116,7 +126,35 @@ def short(text, limit):
 
 
 def clean(text):
-    return core.redact_secrets(str(text or ""))
+    return clean_code(text)
+
+
+def _context_args(args):
+    """Keep the original validated arguments for the dispatcher only."""
+    if not isinstance(args, dict):
+        return {}
+    result = {}
+    for key, value in args.items():
+        if isinstance(value, str):
+            result[key] = clean(value)
+        elif isinstance(value, list):
+            result[key] = [clean(item) for item in value if isinstance(item, str)]
+        elif type(value) in (bool, int):
+            result[key] = value
+    return result
+
+
+def _rejected_calls(incoming):
+    """Expose the field names needed to repair a malformed call, never its values."""
+    summary = []
+    for item in incoming:
+        fn = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name, args = fn.get("name"), fn.get("arguments")
+        summary.append({"name": clean(name) if isinstance(name, str) else "",
+                        "arguments": {clean(key): "…" for key in args} if isinstance(args, dict) else {}})
+    return dumps(summary)
 
 
 def dumps(data):
@@ -126,7 +164,7 @@ def dumps(data):
 def _unique_pairs(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise InvalidStream("Повторяющийся ключ в сообщении модели.")
+        raise ModelMistake("Повторяющийся ключ в сообщении модели.")
     return result
 
 
@@ -134,44 +172,47 @@ def _parse(text):
     try:
         return json.loads(text, object_pairs_hook=_unique_pairs)
     except (ValueError, RecursionError, UnicodeError) as exc:
-        raise InvalidStream("Некорректный JSON модели.") from exc
+        raise ModelMistake("Некорректный JSON модели.") from exc
 
 
 def validate(name, args):
     if not isinstance(name, str) or name not in SCHEMAS or not isinstance(args, dict):
-        raise InvalidStream("Неизвестный инструмент или неверные аргументы.")
+        raise ModelMistake("Неизвестный инструмент или неверные аргументы.")
     if len(dumps(args)) > MAX_ARGUMENTS:
-        raise InvalidStream("Аргументы вызова инструмента слишком большие.")
+        raise ModelMistake("Аргументы вызова инструмента слишком большие.")
     schema = SCHEMAS[name]
     allowed = schema["properties"]
     if set(args) - allowed.keys() or set(schema.get("required", [])) - args.keys():
-        raise InvalidStream(f"Неверный набор параметров {name}.")
+        raise ModelMistake(f"Неверный набор параметров {name}.")
+    # Small models often write numbers as text: {"depth": "2"}.
+    args = {key: int(value) if allowed[key]["type"] == "integer" and isinstance(value, str)
+            and re.fullmatch(r"[0-9]{1,9}", value.strip()) else value for key, value in args.items()}
     for key, value in args.items():
         kind = allowed[key]["type"]
         expected = {"string": str, "integer": int, "boolean": bool, "array": list}[kind]
         if type(value) is not expected:
-            raise InvalidStream(f"Неверный тип параметра {key}.")
+            raise ModelMistake(f"Неверный тип параметра {key}.")
         if kind == "array":
             if len(value) > 40 or any(not isinstance(p, str) or not p.strip() for p in value):
-                raise InvalidStream("Ожидалось до 40 путей.")
+                raise ModelMistake("Ожидалось до 40 путей.")
         if kind == "string" and ("\x00" in value or (
                 key not in {"content", "new_text", "args"} and not value.strip())):
-            raise InvalidStream(f"Неверное значение {key}.")
+            raise ModelMistake(f"Неверное значение {key}.")
     if len(args.get("command", "")) > 4000 or len(args.get("args", "")) > 4000:
-        raise InvalidStream("Слишком длинная команда.")
+        raise ModelMistake("Слишком длинная команда.")
     if not 1 <= args.get("depth", 1) <= 4 or not 5 <= args.get("timeout_seconds", 240) <= 900:
-        raise InvalidStream("Неверная глубина поиска или таймаут.")
+        raise ModelMistake("Неверная глубина поиска или таймаут.")
     if not 1 <= args.get("start_line", 1) <= args.get("end_line", 2**31 - 1):
-        raise InvalidStream("Неверный диапазон строк.")
+        raise ModelMistake("Неверный диапазон строк.")
     return name, args
 
 
 def native_call(call):
     if not isinstance(call, dict) or len(dumps(call)) > MAX_ARGUMENTS:
-        raise InvalidStream("Повреждён или слишком велик вызов инструмента.")
+        raise ModelMistake("Повреждён или слишком велик вызов инструмента.")
     function = call.get("function")
     if not isinstance(function, dict):
-        raise InvalidStream("Отсутствует функция.")
+        raise ModelMistake("Отсутствует функция.")
     args = function.get("arguments", {})
     return validate(function.get("name"), _parse(args) if isinstance(args, str) else args)
 
@@ -184,11 +225,15 @@ def fallback(text, token):
         raw = fence[1]
     if not raw.startswith("{") or not raw.endswith("}") or '"tool"' not in raw:
         return None
-    data = _parse(raw)
-    if (not isinstance(data, dict) or set(data) != {"tool", "args", "token"}
-            or not token or data["token"] != token):
-        raise InvalidStream("Текстовое действие без действующего токена отклонено.")
-    return validate(data["tool"], data["args"])
+    try:
+        data = _parse(raw)
+        if (not isinstance(data, dict) or set(data) != {"tool", "args", "token"}
+                or not token or data["token"] != token):
+            raise ModelMistake("Текстовое действие без действующего токена отклонено.")
+        return validate(data["tool"], data["args"])
+    except ModelMistake as exc:
+        exc.answer = text
+        raise
 
 
 def read_response(response, run):
@@ -202,9 +247,15 @@ def read_response(response, run):
             raise InvalidStream("Слишком большая строка данных Ollama.")
         if not line.strip():
             continue
-        data = _parse(line)
+        try:
+            data = _parse(line)
+        except InvalidStream:
+            # One malformed line must not abort the run and lose the answer.
+            continue
         if not isinstance(data, dict) or not isinstance(data.get("message", {}), dict):
-            raise InvalidStream("Некорректный ответ Ollama.")
+            continue
+        if local_model.is_remote(data):
+            raise InvalidStream("Ollama указала удалённую обработку. Действия модели отклонены.")
         if data.get("error"):
             raise InvalidStream(short(clean(data["error"]), 300))
         message = data.get("message", {})
@@ -218,14 +269,21 @@ def read_response(response, run):
         if chunk:
             parts.append(chunk)
         if len(calls) + len(incoming) > MAX_CALLS:
-            raise InvalidStream("Слишком много вызовов инструментов.")
+            raise ModelMistake("Слишком много вызовов инструментов.", "".join(parts))
         # Validate all calls before *any* of them can reach a dispatcher.
-        calls.extend(native_call(call) for call in incoming)
+        try:
+            calls.extend(native_call(call) for call in incoming)
+        except ModelMistake as exc:
+            exc.answer = "".join(parts) + _rejected_calls(incoming)
+            raise
         if data.get("done") is True:
+            if data.get("done_reason") == "length":
+                raise ModelMistake("Ответ обрезан: превышен «Лимит ответа в токенах».",
+                                   "".join(parts) + dumps([name for name, _ in calls]))
             if data.get("done_reason") not in (None, "stop", "tool_calls"):
                 raise InvalidStream("Генерация остановлена до завершения ответа.")
             if not calls and not "".join(parts).strip():
-                raise InvalidStream("Модель вернула пустой ответ.")
+                raise ModelMistake("Модель вернула пустой ответ.")
             run.check()
             return "".join(parts), calls, data
 
@@ -237,7 +295,25 @@ class _ModelHTTPError(RuntimeError):
         super().__init__(f"Ollama HTTP {code}: " + short(clean(info), 300))
 
 
-def _request_model(run, payload):
+class _SocketHandle:
+    """Closable handle registered before the stream opens, so a stop can
+    shut the socket down even while the request is still being read."""
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def close(self):
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+        try:
+            self._sock.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _request_model(run, body):
     """Keep blocking HTTP I/O off the agent thread, including the first response byte."""
     ready = threading.Event()
     result = None
@@ -246,8 +322,17 @@ def _request_model(run, payload):
         nonlocal result
         try:
             run.check()
+            # Recheck on every step and retry. A metadata failure is never a
+            # reason to retry the request using the fallback model protocol.
+            selected = local_model.require_local_model(body["model"])
+            payload = dumps({**body, "model": selected}).encode("utf-8")
+            run.check_project()
+            run.check()
             try:
-                response = core.ollama_request("/api/chat", data=payload, timeout=1800)
+                response = core.open_ollama_stream(
+                    "/api/chat", payload,
+                    should_stop=lambda: run.stop.is_set(),
+                    register=lambda sock: setattr(run, "response", _SocketHandle(sock)))
             except urllib.error.HTTPError as exc:
                 response = exc
             with response:
@@ -294,26 +379,34 @@ class Protocol:
         self.level = core.thinking_level(run.settings.get("thinking_level"))
         self.mark = uuid.uuid4().hex
         self.native = True
+        self.tools = [t for t in TOOLS if not run.read_only or t["function"]["name"] in READ_ONLY_TOOLS]
         self.think = (core.think_value(self.level)
                       if "thinking" in (run.settings.get("capabilities") or ()) else None)
         self.token = None
+        self.eval_tokens = 0
+        self.eval_seconds = 0.0
         self.previous = []
         self.turn = []
         self.system = (SYSTEM + "\nDepth: " + self.level + "\n"
-                       + self.untrusted("project", dumps({k: v for k, v in fs.summary().items()
-                                                          if k not in ("root", "path")}), 3000)
+                       + self.untrusted("project", dumps({k: v for k, v in fs.summary(include_readme=False).items()
+                                                          if k not in ("root", "path", "readme")}), 3000)
                        + self.untrusted("tree", "\n".join(i["path"] for i in fs.tree(250)), 5000))
+        if run.read_only:
+            self.system += "\nThis project is read-only. Only inspect and explain. No edits or command execution."
         actions = []
         for entry in task["messages"][-24:]:
-            if entry["id"] == input_entry["id"]:
+            if entry["id"] == input_entry["id"] or entry.get("context_scope") != run.context_scope:
                 continue
             if entry["role"] == "user":
-                self.previous.append(self.user(entry))
+                # The UI retains the attachment, but it belongs to its original
+                # request. Only an explicit re-attachment starts another transfer.
+                self.previous.append({"role": "user", "content": clean(entry.get("text"))})
             elif entry["role"] == "assistant":
                 self.previous.append({"role": "assistant", "content": clean(entry.get("text"))})
             elif entry["role"] == "action":
                 act = entry.get("action", {})
-                actions.append({key: act.get(key) for key in ("tool", "args", "status")})
+                actions.append({"tool": act.get("tool"), "args": _context_args(act.get("args")),
+                                "status": act.get("status")})
         if actions:
             self.previous.append({"role": "user", "content": self.untrusted(
                 "previous-actions", dumps(actions[-20:]), 3000)})
@@ -340,20 +433,23 @@ class Protocol:
         mode = core.normalize_context_mode(settings.get("context_mode"), selected)
         sys_text = self.system + "\nCurrent action token: " + self.token
         if not self.native:
-            sys_text += "\nUse the JSON action protocol. Tools: " + dumps(TOOLS)
+            sys_text += "\nUse the JSON action protocol. Tools: " + dumps(self.tools)
         system = {"role": "system", "content": sys_text}
-        cost = sum(map(estimate, [system, *self.previous, *self.turn]))
+        current = sum(map(estimate, [system, *self.turn]))
         if self.native:
-            cost += core.estimate_tokens_text(dumps(TOOLS))
+            current += core.estimate_tokens_text(dumps(self.tools))
+        cost = current + sum(map(estimate, self.previous))
         if mode == "manual":
             limit = core.CTX_OPTIONS.get(selected) or 32768
         elif mode == "max":
             limit = settings.get("model_context")
             if not limit:
-                raise RuntimeError("Максимум контекста неизвестен. Выберите автоматический режим.")
+                raise RuntimeError("Не удалось определить максимум контекста модели. "
+                                   "Выберите «Авто» или число в настройке «Длина контекста».")
         else:
             limit, _ = core.auto_context_limit(cost, predict)
         limit = min(limit, core.CONTEXT_MAX, settings.get("model_context") or core.CONTEXT_MAX)
+        predict = core.answer_token_limit(limit, predict, cost, current, minimum=min(predict, 1024))
         budget = limit - predict - 1024
         # Trim complete past turns only. Retain the current user request and tool pairs.
         while cost > budget and self.previous:
@@ -370,7 +466,7 @@ class Protocol:
                 "keep_alive": core.KEEP_ALIVE_OPTIONS.get(settings.get("keep_alive"), "5m"),
                 "options": {"temperature": 0.15, "num_ctx": limit, "num_predict": predict}}
         if self.native:
-            body["tools"] = TOOLS
+            body["tools"] = self.tools
         if self.think is not None:
             body["think"] = self.think
         return body
@@ -384,7 +480,7 @@ class Protocol:
             run.check()
             body = self._body()
             try:
-                text, calls, data = _request_model(run, dumps(body).encode("utf-8"))
+                text, calls, data = _request_model(run, body)
             except _ModelHTTPError as exc:
                 if exc.code == 400:
                     if self.native and "tool" in exc.info:
@@ -396,27 +492,43 @@ class Protocol:
                 raise
             break
         counts = [data.get(k) for k in ("prompt_eval_count", "eval_count")]
+        generated = data.get("eval_count")
+        if type(generated) is int and generated > 0:
+            self.eval_tokens += generated
+        generation_ns = data.get("eval_duration")
+        if type(generation_ns) in (int, float) and generation_ns > 0:
+            self.eval_seconds += generation_ns / 1e9
         known = [n for n in counts if type(n) is int and n >= 0]
         context = {"model": self.model, "used": sum(known) if known else None,
                    "exact": len(known) == 2, "context_limit": body["options"]["num_ctx"],
                    "done_reason": data.get("done_reason")}
-        if calls:
-            if not self.native:
-                raise InvalidStream("Ответ не соответствует резервному протоколу.")
-            self.turn.append({"role": "assistant", "content": "",
-                              "tool_calls": [{"function": {"name": name, "arguments": args}}
-                                             for name, args in calls]})
-        else:
-            action = fallback(text, self.token)
-            if action:
-                calls = [action]
+        called = bool(calls)
+        if called and not self.native:
+            raise ModelMistake("Ответ не соответствует резервному протоколу.", text)
+        action = None if called else fallback(text, self.token)
+        if action:
+            calls = [action]
         visible = "" if calls else clean(text.replace(self.token, "").replace(self.mark, "")).strip()
         if not calls and not visible:
-            raise InvalidStream("Нет итогового ответа.")
+            raise ModelMistake("Нет итогового ответа.")
         for _, args in calls:
             if self.token in dumps(args) or self.mark in dumps(args):
-                raise InvalidStream("В аргументах обнаружены служебные маркеры.")
+                raise ModelMistake("В аргументах обнаружены служебные маркеры.", text)
+        if called:
+            self.turn.append({"role": "assistant", "content": "",
+                              "tool_calls": [{"function": {"name": name, "arguments": _context_args(args)}}
+                                             for name, args in calls]})
         return visible, calls, context
+
+    def reject(self, mistake):
+        """Show the model its own answer and what was wrong with it."""
+        answer = clean(mistake.answer.replace(self.token, "").replace(self.mark, "")).strip()
+        if answer:
+            self.turn.append({"role": "assistant", "content": short(answer, 2000)})
+        self.turn.append({"role": "user", "content": (
+            f"Your previous answer was rejected and nothing from it was executed. Reason: {mistake} "
+            "Correct it and continue the task. If the answer was too long, make it shorter: "
+            "create a long file with write_file and extend it with edit_file in small steps.")})
 
     def result(self, name, result):
         content = self.untrusted("tool:" + name, result)

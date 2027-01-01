@@ -5,6 +5,8 @@ export type Dialog = {
   cancelText?: string;
   skipText?: string;
   danger?: boolean;
+  /* a question that may appear while the user is typing: Enter must not agree to it */
+  focusCancel?: boolean;
   hideCancel?: boolean;
   input?: { value?: string; placeholder?: string; maxLength?: number } | null;
 };

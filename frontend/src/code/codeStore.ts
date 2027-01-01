@@ -9,12 +9,12 @@ import type {
   TaskSummary,
   Project,
   CodeModel,
-  CodeSettings,
   Level,
   Limits,
   Capabilities,
   Entry,
 } from "./codeApi";
+import type { Dialogs } from "../uiTypes";
 import { listenToCode } from "./codeEvents";
 import {
   checked,
@@ -23,6 +23,7 @@ import {
   modelKey,
   readPref,
   savePref,
+  size,
   t,
 } from "./helpers";
 
@@ -134,7 +135,7 @@ export class CodeSession {
   model = "";
   level: Level = "medium";
   capabilities?: Capabilities;
-  settings: CodeSettings = {};
+  capabilityError = "";
   limits!: Limits;
   run: Run | null = null;
   approvals: Approval[] = [];
@@ -146,6 +147,7 @@ export class CodeSession {
   error = "";
   treeRevision = 0;
   changesRevision = 0;
+  constructor(private uiConfirm: Dialogs["uiConfirm"]) {}
   get mock() {
     return !!chat.developerSettings.mock_mode;
   }
@@ -163,6 +165,17 @@ export class CodeSession {
   }
   get blocked() {
     return this.locked || this.recording || !!this.approvals.length;
+  }
+  get readOnly() {
+    return this.project?.read_only !== false;
+  }
+  get canToggleReadOnly() {
+    return !!this.project && !this.project.missing && !this.blocked &&
+      !this.projectBusy(this.project.id);
+  }
+  private projectBusy(id: string) {
+    return this.run?.project.id === id ||
+      [...this.commands.values()].some((c) => c.project === id && !c.done);
   }
   get terminal() {
     return this.terminalOpen;
@@ -228,7 +241,9 @@ export class CodeSession {
     };
   }
   async open() {
-    this.level = chat.settings.thinking_level || "medium";
+    const rawLevel = chat.settings.thinking_level;
+    this.level = rawLevel === "xhigh" ? "high" : rawLevel || "medium";
+    let damaged: string[] | undefined;
     if (!this.ready) {
       await this.exclusive(async () => {
         const result = checked(await api().code_bootstrap());
@@ -251,9 +266,9 @@ export class CodeSession {
             await api().code_get_task(this.project.id, result.active_task_id),
           ).task;
         }
-        this.settings = result.settings;
         this.limits = result.limits;
         this.ready = true;
+        if (!fresh) damaged = result.damaged_tasks;
       });
     } else if (!this.run && !this.locked) {
       const current = checked(await api().code_get_model());
@@ -263,6 +278,7 @@ export class CodeSession {
     this.models = installed(chat.models);
     this.changed();
     if (!this.mock && !this.offline && !this.run) await this.refreshModels();
+    this.warnDamaged(damaged);
   }
   async refreshModels() {
     if (this.refreshing || this.offline) return;
@@ -281,7 +297,10 @@ export class CodeSession {
         await this.readCapabilities();
       } else if (!this.model && this.models.length)
         await this.chooseModel(modelId(this.models[0]));
-      else this.capabilities = undefined;
+      else {
+        this.capabilities = undefined;
+        this.capabilityError = "";
+      }
     } catch (e) {
       this.report(e);
     } finally {
@@ -292,9 +311,16 @@ export class CodeSession {
   private async readCapabilities() {
     const token = ++this.modelRevision;
     this.capabilities = undefined;
+    this.capabilityError = "";
     if (!this.model || this.mock || this.offline) return;
-    const r = await api().code_model_capabilities(this.model);
-    if (token === this.modelRevision && r.ok) this.capabilities = r;
+    const r = await api().code_model_capabilities(this.model).catch(() => null);
+    if (token !== this.modelRevision) return;
+    if (r?.ok) this.capabilities = r;
+    else
+      this.capabilityError = r?.error || t(
+        "Не удалось проверить локальную модель Ollama.",
+        "Could not verify the local Ollama model.",
+      );
   }
   chooseModel(id: string) {
     return this.exclusive(async () => {
@@ -310,18 +336,25 @@ export class CodeSession {
       chat.settings.thinking_level = this.level = level;
     });
   }
-  updateSettings(patch: CodeSettings) {
-    return this.exclusive(async () => {
-      this.settings = checked(await api().code_update_settings(patch)).settings;
-    });
-  }
   selectProject(id?: string, prompt?: string) {
     return this.exclusive(async () => {
-      const r = id
+      let r = id
         ? await api().code_select_project(id)
         : await api().code_pick_project_folder();
       if (!r.ok && r.cancelled) return;
-      const { project, tasks, task } = checked(r);
+      if (!r.ok && r.replaced) {
+        const agreed = await this.uiConfirm({
+          title: t("Это другая папка?", "Is this a different folder?"),
+          message: t(
+            "Раньше по этому пути была другая папка проекта. Если вы сами удалили её и создали или скопировали заново, откройте проект: старые задачи останутся в списке.",
+            "Another project folder used to be at this path. If you deleted it and created or copied it again yourself, open the project: its old tasks will stay in the list.",
+          ),
+          confirmText: t("Открыть проект", "Open project"),
+        });
+        if (agreed !== true) return;
+        r = await api().code_confirm_project_folder();
+      }
+      const { project, tasks, task, damaged_tasks } = checked(r);
       const startDraft = !this.project && !this.drafts.has(project.id + "/")
         ? this.drafts.get(this.owner)
         : undefined;
@@ -339,13 +372,47 @@ export class CodeSession {
         : this.run?.project.id === project.id ? this.run.task : task || null;
       if (startDraft) this.drafts.set(this.owner, startDraft);
       if (prompt) this.suggest(prompt);
+      this.warnDamaged(damaged_tasks);
     });
   }
+  toggleReadOnly() {
+    const project = this.project;
+    if (!project || !this.active || !this.canToggleReadOnly) return;
+    const readOnly = !this.readOnly;
+    return this.exclusive(async () => {
+      if (!readOnly) {
+        const agreed = await this.uiConfirm({
+          title: t("Разрешить правки и команды?", "Allow edits and commands?"),
+          message: t("Разрешение для папки «", "Access to “") + project.path + t(
+            "» действует до закрытия проекта или приложения. Каждую правку и команду нужно подтвердить отдельно. Команды запускаются в Windows AppContainer без сетевых разрешений. Изменения во временной копии не переносятся в проект.",
+            "” lasts until you close this project or the app. Each edit and command needs separate approval. Commands run in Windows AppContainer without network permissions. Changes in the temporary copy are discarded.",
+          ),
+          confirmText: t("Разрешить правки", "Allow edits"),
+          danger: true,
+          focusCancel: true,
+        });
+        if (agreed !== true || !this.active || this.project !== project) return;
+      }
+      const result = checked(await api().code_set_read_only(project.id, readOnly));
+      if (result.read_only !== readOnly)
+        throw Error(t("Сервер не подтвердил смену режима.", "The server did not confirm the mode change."));
+      if (this.project !== project) return;
+      const updated = { ...project, read_only: readOnly };
+      this.project = updated;
+      this.projects = this.projects.map((p) => p.id === project.id ? updated : p);
+    });
+  }
+  private warnDamaged(files: string[] = []) {
+    if (files.length)
+      this.report(
+        t(
+          "Файлы задач повреждены, эти задачи пропущены (файлы остались на месте): ",
+          "Task files are damaged and were skipped (the files are still in place): ",
+        ) + files.join(", "),
+      );
+  }
   closeProject(id: string) {
-    if (
-      this.run?.project.id === id ||
-      [...this.commands.values()].some((c) => c.project === id && !c.done)
-    ) {
+    if (this.projectBusy(id)) {
       this.report(
         t(
           "Сначала остановите работу в проекте",
@@ -421,13 +488,78 @@ export class CodeSession {
     const project = this.project;
     if (!project || this.run?.task.id === id) return;
     return this.exclusive(async () => {
-      checked(await api().code_delete_task(project.id, id));
+      const { archived } = checked(await api().code_delete_task(project.id, id));
       this.dropTask(project.id, id);
+      if (archived) await this.confirmArchiveCleanup(project, id);
+    });
+  }
+  clearArchives() {
+    const project = this.project;
+    if (!project || project.missing) return;
+    return this.exclusive(() => this.confirmArchiveCleanup(project, null));
+  }
+  private async confirmArchiveCleanup(project: Project, task: string | null) {
+    const current = () => this.active && this.project?.id === project.id;
+    if (!current()) return;
+    const plan = checked(await api().code_preview_archives(project.id, task));
+    const warning = plan.skipped
+      ? t(
+          " Непроверенные архивы останутся на диске.",
+          " Unverified archives will stay on disk.",
+        )
+      : "";
+    if (!plan.request_id) {
+      if (current())
+        await this.uiConfirm({
+          title: t("Архивы удалённых задач", "Deleted task archives"),
+          message: project.name + " · " +
+            t("Нет архивов для очистки.", "No archives available for cleanup.") + warning,
+          confirmText: t("Понятно", "OK"),
+          hideCancel: true,
+        });
+      return;
+    }
+    const answer = current() && await this.uiConfirm({
+      title: task
+        ? t("Удалить также журнал и копии?", "Also delete the journal and backups?")
+        : t("Очистить архивы удалённых задач?", "Clear deleted task archives?"),
+      message: project.name + " · " + size(plan.bytes) + "\n" +
+        (task
+          ? t("Задача удалена.", "Task deleted.")
+          : t("Удалённых задач в архиве — ", "Deleted tasks in the archive — ") + plan.count + ".") +
+        t(
+          " Журналы и резервные копии будут удалены без возможности восстановления. Файлы проекта и оставшиеся задачи не изменятся.",
+          " This permanently deletes the journals and backups. Project files and remaining tasks will stay unchanged.",
+        ) + warning,
+      confirmText: t("Удалить копии и журналы", "Delete backups and journals"),
+      cancelText: t("Оставить", "Keep"),
+      danger: true,
+      focusCancel: true,
+    });
+    checked(await api().code_purge_archives(project.id, plan.request_id, answer === true && current()));
+  }
+  clearHistory(id: string) {
+    const project = this.project;
+    if (!project || this.run?.task.id === id) return;
+    return this.exclusive(async () => {
+      const { task } = checked(await api().code_clear_history(project.id, id));
+      const owner = project.id + "/" + id;
+      this.drafts.delete(owner);
+      this.contexts.delete(owner);
+      for (const command of this.commands.values())
+        if (command.project === project.id && command.task === id)
+          this.commands.delete(command.id);
+      if (this.project?.id !== project.id) return;
+      if (this.task?.id === id) this.task = task;
+      this.upsert(task);
     });
   }
   private dropTask(project: string, id: string) {
     this.drafts.delete(project + "/" + id);
     this.contexts.delete(project + "/" + id);
+    for (const command of this.commands.values())
+      if (command.project === project && command.task === id)
+        this.commands.delete(command.id);
     if (project !== this.project?.id) return;
     this.tasks = this.tasks.filter((t) => t.id !== id);
     if (this.task?.id === id) this.task = null;
@@ -473,7 +605,7 @@ export class CodeSession {
     if (this.run || (!text.trim() && !files.length)) return;
     if (!project)
       return this.report(t("Сначала откройте папку проекта.", "Open a project folder first."));
-    if (!this.mock && (!this.available || this.offline || this.refreshing)) return;
+    if (!this.mock && (!this.available || this.offline || this.refreshing || this.capabilityError)) return;
     return this.exclusive(async () => {
       if (text.length > this.limits.text_chars)
         throw Error(t("Сократите запрос", "Shorten your prompt"));
@@ -503,7 +635,7 @@ export class CodeSession {
         };
         task.messages.push({
           role: "user",
-          text: text.trim(),
+          text: r.display_text ?? text.trim(),
           files: files.filter((f) => f.kind !== "image").map(({ name }) => ({ name })),
           images: files.filter((f) => f.kind === "image").map((f) => f.data),
           image_names: files.filter((f) => f.kind === "image").map((f) => f.name),
@@ -610,13 +742,21 @@ export class CodeSession {
       (d.stopped
         ? t("Остановлено", "Stopped")
         : d.ok
-          ? t("Завершено", "Completed")
+          ? ""
           : t("Ошибка агента", "Agent failed"));
+    const speed =
+      typeof d.speed === "number" && d.speed > 0
+        ? d.speed
+        : d.eval_count && d.eval_seconds
+          ? d.eval_count / d.eval_seconds
+          : undefined;
     run.task.messages.push({
       role: "status",
       text,
       duration: d.active ?? d.elapsed,
       approval: d.approval,
+      speed,
+      tokens: d.eval_count ?? undefined,
     });
     this.run = null;
     this.treeRevision++;
@@ -655,6 +795,7 @@ export class CodeSession {
     if (!d.run_id || !d.project_id) return false;
     if (d.kind === "manual" || d.kind === "revert") {
       return (
+        !this.readOnly &&
         !!this.manual &&
         this.manual.kind === d.kind &&
         this.manual.project === d.project_id &&
@@ -664,6 +805,7 @@ export class CodeSession {
     return (
       !!this.run &&
       !this.run.stopping &&
+      this.run.project.read_only === false &&
       this.run.id === d.run_id &&
       this.run.project.id === d.project_id &&
       this.run.task.id === d.task_id
@@ -703,7 +845,7 @@ export class CodeSession {
   execute() {
     const project = this.project;
     const command = this.command.trim();
-    if (!project || !command || this.offline) return;
+    if (!project || this.readOnly || !command || this.offline) return;
     return this.exclusive(async () => {
       this.manual = { project: project.id, task: null, kind: "manual" };
       try {
@@ -717,7 +859,7 @@ export class CodeSession {
   revert(id: string) {
     const project = this.project,
       task = this.task;
-    if (!project || !task || this.run) return;
+    if (!project || this.readOnly || !task || this.run) return;
     return this.exclusive(async () => {
       this.manual = { project: project.id, task: task.id, kind: "revert" };
       try {

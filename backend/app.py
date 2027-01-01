@@ -71,12 +71,18 @@ APP_ICON = BASE / "assets" / "icon.ico"
 ensure_webview2()
 webview.settings["ALLOW_FILE_URLS"] = False
 api = create_api()
+saved_bounds = api._get_saved_window_bounds()
+window_kwargs = {
+    "width": saved_bounds["width"] if (saved_bounds and sys.platform != "win32") else 1280,
+    "height": saved_bounds["height"] if (saved_bounds and sys.platform != "win32") else 820,
+}
+if saved_bounds and sys.platform != "win32":
+    window_kwargs["x"] = saved_bounds["x"]
+    window_kwargs["y"] = saved_bounds["y"]
 window = webview.create_window(
     "Kernel AI",
     (BASE / "frontend" / "dist" / "index.html").as_uri(),
     js_api=api,
-    width=1280,
-    height=820,
     min_size=(900, 600),
     background_color="#101116",
     frameless=True,
@@ -84,11 +90,23 @@ window = webview.create_window(
     shadow=True,
     resizable=True,
     text_select=True,
+    **window_kwargs,
 )
 api._attach_window(window)
 if sys.platform == "win32":
     from backend.services.windows_frame import install
     install(window, api)
+else:
+    def _on_shown_other():
+        if saved_bounds and saved_bounds.get("maximized"):
+            try:
+                window.maximize()
+            except Exception:
+                pass
+        api._capture_window_bounds()
+    window.events.shown += _on_shown_other
+    window.events.moved += api._capture_window_bounds
+    window.events.resized += api._capture_window_bounds
 
 
 def on_closed():
@@ -108,3 +126,5 @@ try:
     )
 except TypeError:
     webview.start(debug=False)  # compatibility with older pywebview versions
+# The "closed" event runs in a thread that dies together with the program: wait here until it has finished.
+api.close()

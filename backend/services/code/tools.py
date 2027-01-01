@@ -5,7 +5,6 @@ import itertools
 import re
 import time
 import uuid
-import webbrowser
 from dataclasses import dataclass
 
 from .launch import launch_plan
@@ -39,11 +38,11 @@ def warnings(command):
     low = str(command or "").lower()
     warnings = []
     if re.search(r"(?:^|[\s\"'])[a-z]:[\\/]", low) or "\\\\" in low:
-        warnings.append("• В команде есть абсолютный или сетевой путь: она может затронуть файлы вне проекта.")
+        warnings.append("• В команде есть абсолютный или сетевой путь: он может быть недоступен в копии.")
     if re.search(r"https?://|ftp://|\bcurl\b|\bwget\b|invoke-webrequest|\biwr\b|start-bitstransfer", low):
-        warnings.append("• Команда может использовать сеть.")
+        warnings.append("• Команда запрашивает сеть, доступ к ней отключён.")
     if re.search(r"\breg(\.exe)?\b|schtasks|start-process|new-service|set-executionpolicy|\bsc(\.exe)?\b", low):
-        warnings.append("• Команда может изменить настройки Windows или запустить другой процесс.")
+        warnings.append("• Команда запрашивает изменение настроек или запуск другого процесса.")
     if re.search(r"\bcmd(\.exe)?\b|powershell|pwsh|\bpython\b|\bpy\b|\bnode\b|\bnpm\b|\bpip\b", low):
         warnings.append("• Команда запускает интерпретатор или другую программу, которая может выполнить произвольный код.")
     if re.search(r"-enc(?:odedcommand)?\b|frombase64string|downloadstring|invoke-command", low):
@@ -56,18 +55,21 @@ def warnings(command):
 
 def confirm_process(host, run, kind, plans, command=""):
     host._code_live(run, process=True)
-    details = "\n\n".join(plan.display() for plan in plans)
+    if len(plans) != 1:
+        raise ValueError("Для каждой команды требуется отдельное подтверждение.")
+    details = plans[0].display()
     if clean(details) != details:
         raise PermissionError("Не передавайте секреты в команде запуска.")
     if command:
         details += "\n\n" + warnings(command)
-    details += ("\n\nВыполняется с правами вашего пользователя. Доступ к сети и файлам вне проекта "
-                "не ограничен. Последствия команд не откатываются автоматически.")
+    details += ("\n\nWindows AppContainer · без сетевых разрешений. Рабочая папка — временная копия. "
+                "Файлы с распознанными секретами, двоичные данные и файлы больше 2 МиБ пропускаются "
+                "(кроме выбранной программы). Изменения копии не переносятся в проект.")
     approved = host._code_approvals.request(
         run, kind, TITLES["run_command" if kind == "command" else
                           "verify_project" if kind == "verify" else
                           "launch_program" if kind == "launch" else "manual"],
-        details, {"commands": [list(plan.argv) for plan in plans], "cwd": run.root})
+        details, {"commands": [list(plan.argv) for plan in plans], "source": run.root, "isolation": "AppContainer"})
     if approved:
         host._code_live(run, process=True)
     return approved
@@ -75,7 +77,7 @@ def confirm_process(host, run, kind, plans, command=""):
 
 def change(host, run, tool, args, reads=None):
     from .changes import Changes
-    host._code_live(run)
+    host._code_live(run, write=True)
     changes = Changes(host._code_store, run.project_id, run.task_id)
     revert = tool == "revert"
     plan = (changes.preview_revert(args["change_id"]) if revert
@@ -90,7 +92,7 @@ def change(host, run, tool, args, reads=None):
     if not host._code_approvals.request(run, tool, TITLES[tool], details,
                                         {"path": plan["path"], "new_path": plan.get("new_path")}):
         return None
-    host._code_live(run)
+    host._code_live(run, write=True)
     # Changes serializes commits under PROFILE_LOCK. Leave the host lock free
     # so a concurrent stop can interrupt a large backup before the commit.
     apply = changes.apply_revert if revert else changes.apply_mutation
@@ -118,6 +120,8 @@ def command_result(data):
         lines.append("Превышено время ожидания.")
     elif data["cancelled"]:
         lines.append("Процесс остановлен.")
+    elif data.get("cleanup_error"):
+        lines.append("Windows не подтвердила полную очистку AppContainer.")
     elif data.get("read_error"):
         lines.append("Не удалось полностью прочитать вывод процесса.")
     for key in ("stdout", "stderr"):
@@ -139,7 +143,7 @@ class ToolRunner:
         self.reads = {}
 
     def execute(self, name, args):
-        validate(name, args)
+        name, args = validate(name, args)
         host, run = self.host, self.run
         run.check()
         public_args = {key: short(clean(value), 500) if isinstance(value, str) else value
@@ -227,14 +231,10 @@ class ToolRunner:
             return command_result(terminal.wait(run, plan, cmd))
         if name == "launch_program":
             plan = launch_plan(fs, path, args.get("args", ""))
+            if plan.html:
+                raise PermissionError("Открытие HTML во внешнем браузере отключено для изоляции.")
             if not confirm_process(host, run, "launch", [plan]):
                 return denied()
-            if plan.html:
-                plan.verify()
-                run.check()
-                if not webbrowser.open(plan.html):
-                    raise RuntimeError("Не удалось передать HTML-файл браузеру.")
-                return Result("HTML передан браузеру. Появление окна не подтверждено.")
             result = terminal.launch(run, plan)
             if result.get("exited"):
                 return command_result(result)
@@ -244,11 +244,10 @@ class ToolRunner:
             steps, notes = verification_plan(fs, task["changes"], args.get("paths"))
             if not steps:
                 return Result("\n".join(notes), "skipped")
-            if not confirm_process(host, run, "verify", steps):
-                return denied()
             status = "ok"
             for step in steps:
-                host._code_live(run, process=True)
+                if not confirm_process(host, run, "verify", [step]):
+                    return denied()
                 result = command_result(terminal.wait(run, step))
                 if result.status != "ok":
                     status = "error"

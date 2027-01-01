@@ -406,6 +406,17 @@ body:not(.code-foreground) .mode-switch.needs-attention::after {
   flex-direction: column;
   gap: 14px;
 }
+.kc-dialog .kc-isolation {
+  margin: 0;
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--accent2);
+  background: var(--st-hover);
+  color: var(--text);
+  border-radius: 6px;
+}
+.kc-dialog .modal-actions {
+  margin-top: 0;
+}
 .kc-dialog::backdrop {
   background: rgb(0 0 0 / 0.57);
   backdrop-filter: blur(4px);
@@ -419,4 +430,175 @@ body:not(.code-foreground) .mode-switch.needs-attention::after {
 .kc-request pre {
   unicode-bidi: plaintext;
   direction: ltr;
+}
+
+/* ===== Unslop — kernel code surfaces (same graphite/ember direction) ===== */
+.kc-app .mode-switch-item {
+  border-radius: 8px;
+}
+.kc-app .mode-switch-item.selected {
+  border-color: var(--line);
+  background: var(--panel2);
+}
+.kc-app .mode-switch-icon {
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--muted);
+}
+.kc-tools .sb-toggle {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.kc-tools .sb-toggle:hover {
+  background: var(--panel2);
+  color: var(--text);
+}
+.kc-tools .sb-toggle[aria-pressed="true"],
+#codeSummary[aria-expanded="true"] {
+  background: var(--panel2);
+  color: var(--text);
+}
+.kc-tools .sb-toggle .ico {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.5;
+}
+.kc-tools .kc-access {
+  display: flex;
+  align-items: center;
+  width: auto;
+  gap: 6px;
+  padding: 0 9px;
+  border-color: var(--line);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.kc-tools .kc-access[aria-pressed="false"] {
+  color: var(--tone-e2aa5e, #e2aa5e);
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.welcome-logo.kc-hero {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel2);
+  color: var(--text);
+}
+.kc-app .kc-welcome h1 {
+  font-size: clamp(30px, 3.5vw, 40px);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+.kc-app .kc-welcome h1 em {
+  font-style: normal;
+  color: inherit;
+}
+.kc-welcome p {
+  color: var(--muted);
+}
+.kc-suggestions b {
+  font-size: 13px;
+  font-weight: 500;
+}
+.kc-suggestions small {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.kc-warning,
+.kc-banner {
+  margin: 12px 16px 0;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+  font-size: 13px;
+}
+.kc-running {
+  color: var(--muted);
+}
+.kc-dot {
+  background: var(--green);
+  animation: kc-dot-pulse 1.4s ease-in-out infinite;
+}
+@keyframes kc-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kc-dot {
+    animation: none;
+  }
+}
+.kc-action {
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.kc-app summary {
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.kc-action-title {
+  font-weight: 500;
+}
+.kc-action pre {
+  margin: 0 12px 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--u-deep);
+  font-size: 12px;
+}
+.kc-panel,
+.kc-terminal {
+  --sidebar-surface: var(--u-deep);
+  background: var(--u-deep);
+  padding: 16px;
+  gap: 8px;
+}
+.light :is(.kc-panel, .kc-terminal) {
+  --sidebar-surface: var(--u-deep);
+}
+.kc-panel .kc-tree-row {
+  min-height: 32px;
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+.kc-panel .kc-tree-row:hover {
+  background: var(--panel2);
+}
+.kc-hunk {
+  color: var(--accent-text);
+}
+.kc-log {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--u-deep);
+}
+.kc-log .kc-line {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.kc-request {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.modal.kc-dialog {
+  border: 1px solid var(--menu-line);
+  border-radius: 16px;
+  background: var(--menu-bg);
 }

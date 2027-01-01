@@ -1,6 +1,10 @@
 """Kernel AI shared core helpers extracted from the original app.py.
 UI-specific CustomTkinter code is intentionally excluded.
 """
+import base64
+import filecmp
+import hashlib
+import io
 import json
 import logging
 import logging.handlers
@@ -8,6 +12,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -83,12 +88,238 @@ def ollama_request(path, data=None, method=None, timeout=10, headers=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoOllamaRedirect())
     return opener.open(req, timeout=timeout)
 
-OLLAMA_INSTALLER_URL = "https://ollama.com/download/OllamaSetup.exe"
-OLLAMA_SITE = "https://ollama.com/download"
+class OllamaStream:
+    """NDJSON line reader over a raw Ollama socket.
+
+    Reads wake every 0.5s to honour should_stop, so a silent server (long
+    prompt processing, a thinking pause) never blocks a stop indefinitely.
+    Closing the registered socket from another thread also wakes reads.
+    """
+
+    def __init__(self, sock, should_stop=None):
+        self._sock = sock
+        self._should_stop = should_stop
+        self._raw = bytearray()
+        self._decoded = bytearray()
+        self._framing = "eof"
+        self._remaining = 0
+        self._chunk_left = None
+        self._eof = False
+        self._closed = False
+
+    def _check_stop(self):
+        if self._should_stop is not None and self._should_stop():
+            raise InterruptedError("Работа остановлена.")
+
+    def _fill_raw(self):
+        while True:
+            try:
+                data = self._sock.recv(65536)
+            except socket.timeout:
+                self._check_stop()
+                continue
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                return False
+            if not data:
+                return False
+            self._raw += data
+            return True
+
+    def _read_raw_line(self, limit=65536):
+        while b"\n" not in self._raw:
+            if len(self._raw) > limit:
+                raise RuntimeError("Ollama вернула слишком большую строку данных.")
+            if not self._fill_raw():
+                break
+        index = self._raw.find(b"\n")
+        if index < 0:
+            line = bytes(self._raw)
+            self._raw.clear()
+            return line
+        line = bytes(self._raw[:index + 1])
+        del self._raw[:index + 1]
+        return line
+
+    def _consume_chunk_crlf(self):
+        while len(self._raw) < 2:
+            if not self._fill_raw():
+                break
+        if self._raw[:1] == b"\n":
+            del self._raw[:1]
+        elif self._raw[:2] == b"\r\n":
+            del self._raw[:2]
+
+    def _fill_decoded(self):
+        """Add new bytes to the decoded buffer; False only at the end of the body.
+
+        The buffer may already hold a line without its newline, so leftovers
+        must never count as new data: readline() would spin forever.
+        """
+        if self._framing == "chunked":
+            if self._chunk_left is None:
+                line = self._read_raw_line()
+                if not line.strip():
+                    return False
+                try:
+                    size = int(line.split(b";")[0].strip(), 16)
+                except ValueError:
+                    raise RuntimeError("некорректный размер чанка ответа Ollama")
+                if size == 0:
+                    while True:
+                        trailer = self._read_raw_line()
+                        if trailer in (b"", b"\r\n", b"\n"):
+                            break
+                    return False
+                self._chunk_left = size
+            if not self._raw and not self._fill_raw():
+                return False
+            take = min(self._chunk_left, len(self._raw))
+            self._decoded += self._raw[:take]
+            del self._raw[:take]
+            self._chunk_left -= take
+            if self._chunk_left == 0:
+                self._chunk_left = None
+                self._consume_chunk_crlf()
+            return bool(self._decoded)
+        if self._framing == "length":
+            if self._remaining <= 0:
+                return False
+            if not self._raw and not self._fill_raw():
+                return False
+            take = min(self._remaining, len(self._raw))
+            self._decoded += self._raw[:take]
+            del self._raw[:take]
+            self._remaining -= take
+            return bool(self._decoded)
+        if not self._raw and not self._fill_raw():
+            return False
+        self._decoded += self._raw
+        self._raw.clear()
+        return True
+
+    def readline(self, limit=-1):
+        while True:
+            index = self._decoded.find(b"\n")
+            if index >= 0:
+                end = index + 1
+                if limit > 0:
+                    end = min(end, limit)
+                line = bytes(self._decoded[:end])
+                del self._decoded[:end]
+                return line
+            if limit > 0 and len(self._decoded) >= limit:
+                line = bytes(self._decoded[:limit])
+                del self._decoded[:limit]
+                return line
+            if self._eof or not self._fill_decoded():
+                self._eof = True
+                line = bytes(self._decoded)
+                self._decoded.clear()
+                return line[:limit] if limit > 0 else line
+
+    def read_limited(self, limit=65536):
+        parts = []
+        total = 0
+        while total < limit:
+            piece = self.readline(limit - total)
+            if not piece:
+                break
+            parts.append(piece)
+            total += len(piece)
+        return b"".join(parts)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+        try:
+            self._sock.close()
+        except (OSError, ValueError):
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def open_ollama_stream(path, payload, should_stop=None, register=None, host=None, port=None):
+    """Open a streaming Ollama request whose socket stays interruptible.
+
+    The socket is handed to register() right after connect, before anything
+    is sent, so stoppers can shut it down during prompt processing, thinking
+    and answering alike. Raises urllib HTTPError for non-2xx responses.
+    """
+    validate_ollama_url(OLLAMA_URL)
+    path = str(path or "")
+    if not path.startswith("/api/") or any(ch in path for ch in "\r\n"):
+        raise RuntimeError("недопустимый путь API Ollama")
+    parsed = urllib.parse.urlsplit(OLLAMA_URL)
+    host = host or parsed.hostname or "127.0.0.1"
+    port = port or parsed.port or OLLAMA_PORT
+    payload = bytes(payload or b"")
+    sock = socket.create_connection((host, port), timeout=10)
+    try:
+        sock.settimeout(0.5)
+        if register is not None:
+            register(sock)
+        request = (
+            f"POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            "Content-Type: application/json\r\nAccept: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + payload
+        view = memoryview(request)
+        while view:
+            try:
+                sent = sock.send(view)
+            except socket.timeout:
+                if should_stop is not None and should_stop():
+                    raise InterruptedError("Работа остановлена.")
+                continue
+            view = view[sent:]
+        stream = OllamaStream(sock, should_stop)
+        status_line = stream._read_raw_line().decode("latin1", "replace").strip()
+        parts = status_line.split(None, 2)
+        if len(parts) < 2 or not parts[1].isdigit():
+            if should_stop is not None and should_stop():
+                raise InterruptedError("Работа остановлена.")
+            raise RuntimeError("некорректный ответ Ollama")
+        status = int(parts[1])
+        headers = {}
+        while True:
+            line = stream._read_raw_line().decode("latin1", "replace").strip()
+            if not line:
+                break
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            stream._framing = "chunked"
+        elif headers.get("content-length", "").isdigit():
+            stream._framing = "length"
+            stream._remaining = int(headers["content-length"])
+        if status >= 400:
+            body = stream.read_limited(65536)
+            stream.close()
+            raise urllib.error.HTTPError(
+                OLLAMA_URL.rstrip("/") + path, status,
+                parts[2] if len(parts) > 2 else "", headers, io.BytesIO(body))
+        return stream
+    except BaseException:
+        sock.close()
+        raise
+
+
 # Official standalone Windows CLI: only ollama.exe + GPU libraries, no tray app,
 # noStart Menu shortcut and no pop-up windows.
 OLLAMA_RELEASES_API = "https://api.github.com/repos/ollama/ollama/releases/latest"
 OLLAMA_STANDALONE_ASSET = "ollama-windows-amd64.zip"
+OLLAMA_SETUP_ASSET = "OllamaSetup.exe"
 OLLAMA_CHECKSUM_ASSET = "sha256sum.txt"
 OLLAMA_STANDALONE_MAX_BYTES = 4 * 2**30
 OLLAMA_EXTRACT_MAX_BYTES = 8 * 2**30
@@ -98,15 +329,17 @@ DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CRE
 _OLLAMA_START_LOCK = threading.RLock()
 _OLLAMA_PROCESS = None
 _CHAT_LOAD_FAILED = False
+_SETTINGS_LOAD_FAILED = False
+LOAD_PROBLEMS = []   # damaged files found by load_settings() and load_chats(), shown once at startup
 DOWNLOAD_TIMEOUT_SECONDS = 3600
 PROGRESS_INTERVAL = 0.1  # Seconds between intermediate WebView updates.
 MAX_DOWNLOAD_BYTES = 5 * 2**30
 MAX_ARCHIVE_BYTES = 512 * 2**20
 MAX_CHAT_FILE_BYTES = 768 * 2**20
 HOME = os.path.expanduser("~")   # рабочая папка для внешних программ (не временная папка .exe)
-APP_VERSION = "2.0.16"
+APP_VERSION = "2.0.17"
 # Адрес latest.json на GitHub (raw). Программа сверяет version с APP_VERSION.
-UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/kyrylopov/Kernels/main/latest.json"
+UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/kyrylopov/Kernel/main/latest.json"
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -141,16 +374,51 @@ def chats_path():
     return os.path.join(data_dir(), "chats.json")
 
 
+def _keep_damaged_copy(path):
+    """Copy a damaged file aside, so that later writes cannot destroy it. Returns the copy's path."""
+    base, ext = os.path.splitext(path)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(path)))
+    number = 1
+    while True:
+        copy = f"{base}-damaged-{stamp}{'' if number == 1 else f'-{number}'}{ext}"
+        if not os.path.exists(copy):
+            shutil.copy2(path, copy)
+            return copy
+        if filecmp.cmp(path, copy, shallow=False):
+            return copy   # the same damaged file was already found by an earlier start
+        number += 1
+
+
 def load_settings():
+    global _SETTINGS_LOAD_FAILED
+    path = settings_path()
+    _SETTINGS_LOAD_FAILED = False
     try:
-        with open(settings_path(), encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("неверная структура файла настроек")
+        return data
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        log_error("load settings", exc)
+        copy = None
+        try:
+            copy = _keep_damaged_copy(path)
+        except Exception as copy_error:
+            # Without a copy the next write would destroy what could not be read.
+            _SETTINGS_LOAD_FAILED = True
+            log_error("copy damaged settings", copy_error)
+        LOAD_PROBLEMS.append({"what": "settings", "copy": copy})
         return {}
 
 
 def save_settings(data):
     """Persist settings atomically and report whether the write succeeded."""
+    if _SETTINGS_LOAD_FAILED:
+        log_error("save settings", RuntimeError("настройки не прочитаны и копия не создана; запись заблокирована"))
+        return False
     path = settings_path()
     tmp = path + ".tmp"
     try:
@@ -171,38 +439,48 @@ def save_settings(data):
         return False
 
 
+def _valid_message(message):
+    if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
+            or not isinstance(message.get("content", ""), str)):
+        return False
+    images = message.get("images", [])
+    files = message.get("files", [])
+    return (isinstance(images, list) and all(isinstance(image, str) for image in images)
+            and isinstance(files, list)
+            and all(isinstance(item, dict) and isinstance(item.get("content", ""), str) for item in files))
+
+
+def _read_chat_list(path):
+    """Chats from the history file: (chats, how many are unreadable, whether the file is damaged)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return data, 0, False
+    except ValueError:
+        pass
+    # The file as a whole is not a list. save_chats() starts every chat on its own line with
+    # two spaces, a position no text inside a chat can have, so each one can be tried alone.
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    chats, lost, decoder = [], 0, json.JSONDecoder()
+    for start in re.finditer(r"^  (?=\{)", text, re.M):
+        try:
+            chats.append(decoder.raw_decode(text, start.end())[0])
+        except ValueError:
+            lost += 1
+    return chats, lost, True
+
+
 def load_chats():
+    """Saved conversations. Damaged entries are skipped after the original file was copied aside."""
     global _CHAT_LOAD_FAILED
     path = chats_path()
     _CHAT_LOAD_FAILED = False
     try:
         if os.path.getsize(path) > MAX_CHAT_FILE_BYTES:
             raise ValueError("файл истории превышает безопасный лимит размера")
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, list) or any(not isinstance(chat, dict) for chat in data):
-            raise ValueError("неверная структура файла истории")
-        for chat in data:
-            if not isinstance(chat.get("id"), str):
-                raise ValueError("у чата отсутствует корректный идентификатор")
-            if not isinstance(chat.get("title", "Чат"), str):
-                raise ValueError("у чата некорректное название")
-            chat.setdefault("title", "Чат")
-            messages = chat.get("messages", [])
-            if not isinstance(messages, list):
-                raise ValueError("список сообщений чата повреждён")
-            for message in messages:
-                if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
-                        or not isinstance(message.get("content", ""), str)):
-                    raise ValueError("найдено некорректное сообщение в истории")
-                images = message.get("images", [])
-                files = message.get("files", [])
-                if (not isinstance(images, list) or any(not isinstance(image, str) for image in images)
-                        or not isinstance(files, list)
-                        or any(not isinstance(item, dict) or not isinstance(item.get("content", ""), str)
-                               for item in files)):
-                    raise ValueError("найдено некорректное вложение в истории")
-        return data
+        found, lost_chats, damaged = _read_chat_list(path)
     except FileNotFoundError:
         return []
     except Exception as exc:
@@ -211,6 +489,31 @@ def load_chats():
         _CHAT_LOAD_FAILED = True
         log_error("load chat history", exc)
         return []
+    chats, lost_messages = [], 0
+    for chat in found:
+        if (not isinstance(chat, dict) or not isinstance(chat.get("id"), str)
+                or not isinstance(chat.get("messages", []), list)):
+            lost_chats += 1
+            continue
+        if not isinstance(chat.get("title"), str):
+            chat["title"] = "Чат"
+        for key, kinds in (("model", str), ("updated", (int, float))):
+            if key in chat and not isinstance(chat[key], kinds):
+                del chat[key]
+        messages = [message for message in chat.get("messages", []) if _valid_message(message)]
+        lost_messages += len(chat.get("messages", [])) - len(messages)
+        chat["messages"] = messages
+        chats.append(chat)
+    if damaged or lost_chats or lost_messages:
+        log_error("load chat history", ValueError(
+            f"повреждённые записи: чатов {lost_chats}, сообщений {lost_messages}"))
+        try:
+            LOAD_PROBLEMS.append({"what": "chats", "loaded": len(chats), "chats": lost_chats,
+                                  "messages": lost_messages, "copy": _keep_damaged_copy(path)})
+        except Exception as copy_error:
+            _CHAT_LOAD_FAILED = True
+            log_error("copy damaged chat history", copy_error)
+    return chats
 
 
 def save_chats(chats):
@@ -262,10 +565,7 @@ def normalize_dictation_limit(value):
 
 WHISPER_LANG = {"Русский": "ru", "English": "en", "Авто": "auto"}
 WHISPER_DEFAULT_QUALITY = "Точнее (small, около 470 МБ)"
-# С октября 2026 «последний» релиз whisper.cpp не содержит готовых программ: сборки выкладываются
-# отдельными предварительными релизами (b5454 и т.п.), поэтому ищем среди нескольких последних релизов.
-GITHUB_RELEASES_API = "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=30"
-WHISPER_ASSET_NAMES = ("whisper-bin-x64.zip", "whisper-bin-win-cpu-x64.zip")
+# Готовые программы whisper.cpp выкладываются отдельными предварительными релизами (b5454 и т.п.).
 WHISPER_FALLBACK_URL = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"
 WHISPER_ENGINE_SHA256 = "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb"
 WHISPER_MODEL_URLS = [
@@ -293,13 +593,79 @@ def whisper_dir():
     return path
 
 
+# Any account of this computer may write to the folders of Whisper and Piper. After an install from a verified
+# archive the list of files and the SHA-256 of every program and library are kept in the user's profile.
+# Nothing is started while one of them differs or an unknown file lies there: Windows loads DLLs from that folder.
+VOICE_ENGINES = {
+    "whisper": (lambda: os.path.join(whisper_dir(), "bin"), ("whisper-cli.exe", "main.exe")),
+    "piper": (lambda: os.path.join(tts_dir(), "engine"), ("piper.exe",)),
+}
+
+
+def _engine_files(folder):
+    files = {}
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path, digest = os.path.join(root, name), None
+            if name.lower().endswith((".exe", ".dll")):
+                with open(path, "rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            files[os.path.relpath(path, folder)] = digest
+    return files
+
+
+def _engine_record(kind):
+    return os.path.join(data_dir(), f"{kind}_files.json")
+
+
+def voice_engine(kind):
+    """(path, trusted): the program of an engine, and whether its files are the ones that were installed."""
+    find_folder, programs = VOICE_ENGINES[kind]
+    folder = find_folder()
+    try:
+        files = _engine_files(folder)
+    except OSError as exc:
+        log_error(f"проверка файлов {kind}", exc)
+        return None, False
+    program = next((path for name in programs for path in files if os.path.basename(path).lower() == name), None)
+    if not program:
+        return None, False
+    try:
+        with open(_engine_record(kind), encoding="utf-8") as stream:
+            known = json.load(stream)
+        trusted = all(path in known and known[path] == digest for path, digest in files.items())
+    except (OSError, ValueError, TypeError):
+        trusted = False    # installed before this check existed, or by another account
+    return os.path.join(folder, program), trusted
+
+
+def _install_voice_engine(kind, archive, sha256):
+    """Unpack a downloaded archive into the shared folder and remember what was in it."""
+    verify_sha256(archive, sha256)
+    folder = VOICE_ENGINES[kind][0]()
+    staging = folder + ".staging-" + uuid.uuid4().hex
+    os.makedirs(staging, exist_ok=True)
+    try:
+        safe_extract_zip(archive, staging)
+        files = _engine_files(staging)
+        # The same engine may belong to another account: its files cannot be replaced and need not be.
+        if _engine_files(folder) != files:
+            shutil.rmtree(folder, ignore_errors=True)
+            os.replace(staging, folder)
+        record = _engine_record(kind)
+        with open(record + ".tmp", "w", encoding="utf-8") as stream:
+            json.dump(files, stream, ensure_ascii=False, indent=1)
+        os.replace(record + ".tmp", record)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    os.remove(archive)
+    if not voice_engine(kind)[1]:
+        raise RuntimeError("в загруженном архиве нет нужной программы")
+
+
 def find_whisper_exe():
-    base = os.path.join(whisper_dir(), "bin")
-    for root, _, files in os.walk(base):
-        for name in ("whisper-cli.exe", "main.exe"):
-            if name in files:
-                return os.path.join(root, name)
-    return None
+    exe, trusted = voice_engine("whisper")
+    return exe if trusted else None
 
 
 def whisper_model_path(size):
@@ -308,7 +674,7 @@ def whisper_model_path(size):
 
 def whisper_model_ready(size):
     path = whisper_model_path(size)
-    return os.path.exists(path) and os.path.getsize(path) > 50 * 2**20
+    return os.path.exists(path) and os.path.getsize(path) == dict(WHISPER_QUALITY.values())[size]
 
 
 class SpeedMeter:
@@ -369,6 +735,9 @@ def download_to(url, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES, timeout=
                     next_update = now + PROGRESS_INTERVAL
             if progress and reported != received:
                 progress(received, total)
+            if total and received != total:
+                # curl, the second attempt, checks the length itself.
+                raise RuntimeError("файл скачался не полностью")
             out.flush()
             os.fsync(out.fileno())
     except Exception as first_error:
@@ -461,45 +830,10 @@ def download_first(urls, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES):
     raise RuntimeError("; ".join(errors[-2:]) or "не удалось скачать файл")
 
 
-def whisper_engine_urls():
-    urls = []
-    try:
-        req = urllib.request.Request(GITHUB_RELEASES_API, headers={"User-Agent": "KernelAI"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            releases = json.load(r)
-        for rel in releases:                     # от новых к старым, включая предварительные
-            for asset in rel.get("assets", []):
-                if asset.get("name", "").lower() in WHISPER_ASSET_NAMES:
-                    urls.append(asset["browser_download_url"])
-            if urls:
-                break
-    except Exception:
-        pass
-    urls.append(WHISPER_FALLBACK_URL)
-    return urls
-
-
 def install_whisper_engine(progress=None):
     zpath = os.path.join(whisper_dir(), "engine.zip")
     download_first([WHISPER_FALLBACK_URL], zpath, progress, max_bytes=512 * 2**20)
-    verify_sha256(zpath, WHISPER_ENGINE_SHA256)
-    bin_dir = os.path.join(whisper_dir(), "bin")
-    staging = bin_dir + ".staging-" + uuid.uuid4().hex
-    os.makedirs(staging, exist_ok=True)
-    try:
-        safe_extract_zip(zpath, staging)
-        if not any(os.path.isfile(os.path.join(root, name))
-                   for root, _, files in os.walk(staging)
-                   for name in files if name in ("whisper-cli.exe", "main.exe")):
-            raise RuntimeError("в загруженном архиве нет программы распознавания")
-        shutil.rmtree(bin_dir, ignore_errors=True)
-        os.replace(staging, bin_dir)
-        os.remove(zpath)
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    if not find_whisper_exe():
-        raise RuntimeError("в загруженном архиве нет программы распознавания")
+    _install_voice_engine("whisper", zpath, WHISPER_ENGINE_SHA256)
 
 
 def ensure_whisper_model(size, progress=None):
@@ -562,7 +896,20 @@ def read_attachment_text(path):
         _ATT_CACHE[path] = cached
         return cached[1]
 
-    ext = os.path.splitext(path)[1].lower()
+    text = _extract_attachment(path, os.path.splitext(path)[1].lower())
+    _ATT_CACHE[path] = (stamp, text)
+    while len(_ATT_CACHE) > MAX_ATTACH_CACHE_ITEMS:
+        _ATT_CACHE.pop(next(iter(_ATT_CACHE)))
+    return text
+
+
+def attachment_from_bytes(raw, suffix):
+    """Bridge uploads are transient. Never persist or cache the incoming document."""
+    with io.BytesIO(raw) as stream:
+        return _extract_attachment(stream, suffix, size=len(raw))
+
+
+def _extract_attachment(path, ext, *, size=None):
     if ext == ".docx":
         import html
         import zipfile
@@ -594,7 +941,7 @@ def read_attachment_text(path):
         except ImportError:
             raise RuntimeError("для чтения PDF не хватает библиотеки pypdf (python -m pip install pypdf)")
         try:
-            if os.path.getsize(path) > PDF_MAX_BYTES:
+            if (size if size is not None else os.path.getsize(path)) > PDF_MAX_BYTES:
                 raise RuntimeError("PDF слишком большой для безопасной обработки.")
         except OSError as exc:
             raise RuntimeError("Не удалось прочитать PDF.") from exc
@@ -645,8 +992,11 @@ def read_attachment_text(path):
         if not text.strip():
             raise RuntimeError("в этом PDF нет текста (возможно, это скан, то есть картинки)")
     else:
-        with open(path, "rb") as f:
-            raw = f.read(MAX_ATTACH_CHARS * 4 + 1)
+        if size is not None:
+            raw = path.read(MAX_ATTACH_CHARS * 4 + 1)
+        else:
+            with open(path, "rb") as f:
+                raw = f.read(MAX_ATTACH_CHARS * 4 + 1)
         # The "all files" picker may return executables, archives, and other
         # binary formats. Decoding those as cp1251 produces plausible-looking
         # garbage, so reject binary content before it reaches the model.
@@ -666,9 +1016,6 @@ def read_attachment_text(path):
 
     if len(text) > MAX_ATTACH_CHARS:
         text = text[:MAX_ATTACH_CHARS] + "\n[... файл обрезан ...]"
-    _ATT_CACHE[path] = (stamp, text)
-    while len(_ATT_CACHE) > MAX_ATTACH_CACHE_ITEMS:
-        _ATT_CACHE.pop(next(iter(_ATT_CACHE)))
     return text
 
 
@@ -685,13 +1032,13 @@ _MODEL_CONTEXT_LIMIT = {}
 
 
 def model_context_limit(model):
-    """Advertised maximum context from Ollama /api/show, cached per model."""
+    """Advertised maximum context from Ollama /api/show, cached per model once it is known."""
     key = str(model or "").strip()
     if not key:
         return None
-    if key in _MODEL_CONTEXT_LIMIT:
-        return _MODEL_CONTEXT_LIMIT[key]
-    value = None
+    value = _MODEL_CONTEXT_LIMIT.get(key)
+    if value:
+        return value
     try:
         with ollama_request("/api/show", data=json.dumps({"model": key}).encode("utf-8"),
                             timeout=8) as response:
@@ -701,8 +1048,9 @@ def model_context_limit(model):
                   if name.endswith(".context_length") and isinstance(item, int) and item > 0]
         value = max(values) if values else None
     except Exception:
-        value = None
-    _MODEL_CONTEXT_LIMIT[key] = value
+        return None
+    if value:
+        _MODEL_CONTEXT_LIMIT[key] = value
     return value
 
 
@@ -714,20 +1062,64 @@ def normalize_context_mode(mode=None, label=None):
     return "auto" if str(label or "Авто (по умолчанию)") == "Авто (по умолчанию)" else "manual"
 
 
-def read_context_length(model):
-    """Реальный размер контекста загруженной модели (Ollama отдаёт его в /api/ps), если доступен."""
-    try:
-        with ollama_request("/api/ps", timeout=2) as r:
-            for m in json.load(r).get("models") or []:
-                if model in (m.get("name"), m.get("model")):
-                    value = m.get("context_length")
-                    return int(value) if value else None
-    except Exception:
-        pass
-    return None
+THINKING_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_THINKING_STRING_ORDER = ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "on")
+_THINKING_FALLBACK_VALUES = ["low", "medium", "high"]
+_THINKING_FALLBACK_DEFAULT = "medium"
+_NO_THINKING_DECLARED = object()
 
 
-THINKING_LEVELS = ("low", "medium", "high", "max")
+def _same_think_value(a, b):
+    """Compare thinking values without conflating Python bools and ints/strings."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, str) and isinstance(b, str):
+        return a.strip().lower() == b.strip().lower()
+    return a == b
+
+
+def _thinking_rank(value):
+    if value is False:
+        return (0, 0, "")
+    if value is True:
+        return (2, 0, "")
+    text = str(value).strip().lower()
+    if text in _THINKING_STRING_ORDER:
+        return (1, _THINKING_STRING_ORDER.index(text), text)
+    return (1, len(_THINKING_STRING_ORDER), text)
+
+
+def _canonical_thinking_values(raw_values):
+    """Deduplicate and sort thinking values from /api/show while preserving types."""
+    result = []
+    for item in raw_values or []:
+        if isinstance(item, bool):
+            val = item
+        elif isinstance(item, str):
+            val = item.strip().lower()
+            if not val:
+                continue
+        else:
+            continue
+        if not any(_same_think_value(existing, val) for existing in result):
+            result.append(val)
+    result.sort(key=_thinking_rank)
+    return result
+
+
+def valid_thinking_setting_value(value):
+    if isinstance(value, bool):
+        return True
+    return isinstance(value, str) and 1 <= len(value.strip()) <= 32
+
+
+def valid_thinking_by_model(value):
+    if not isinstance(value, dict) or len(value) > 256:
+        return False
+    return all(
+        isinstance(k, str) and 1 <= len(k.strip()) <= 256 and valid_thinking_setting_value(v)
+        for k, v in value.items()
+    )
 
 
 def thinking_level(value):
@@ -735,14 +1127,134 @@ def thinking_level(value):
     return level if level in THINKING_LEVELS else "medium"
 
 
-def think_value(level):
-    """Map a UI level to Ollama's documented think values (low/medium/high).
+def normalize_model_thinking_options(raw_options, capabilities=None):
+    """Return UI/API descriptor for a model's thinking support.
 
-    The Qwen4 template's internal reasoning_effort (xhigh/high/low/off) is
-    mapped by Ollama itself, so xhigh is never sent from the application.
+    Returns dict with keys: mode ('levels'|'toggle'|'none'), values, default, source.
     """
-    level = thinking_level(level)
-    return {"low": "low", "medium": "medium", "high": "high", "max": "high"}[level]
+    if isinstance(raw_options, dict) and isinstance(raw_options.get("values"), list):
+        values = _canonical_thinking_values(raw_options.get("values"))
+        if not values:
+            return {"mode": "none", "values": [], "default": None, "source": "unsupported"}
+        raw_default = raw_options.get("default")
+        if isinstance(raw_default, str):
+            raw_default = raw_default.strip().lower()
+        default = next((v for v in values if _same_think_value(v, raw_default)), None)
+        if default is None:
+            if "medium" in values:
+                default = "medium"
+            elif True in values:
+                default = True
+            else:
+                default = values[-1]
+        if all(isinstance(v, bool) for v in values):
+            if len(values) == 1:
+                return {"mode": "none", "values": values, "default": values[0], "source": "declared"}
+            return {"mode": "toggle", "values": [False, True], "default": bool(default), "source": "declared"}
+        return {"mode": "levels", "values": values, "default": default, "source": "declared"}
+
+    if capabilities is not None and "thinking" not in capabilities:
+        return {"mode": "none", "values": [], "default": None, "source": "unsupported"}
+
+    return {
+        "mode": "levels",
+        "values": list(_THINKING_FALLBACK_VALUES),
+        "default": _THINKING_FALLBACK_DEFAULT,
+        "source": "fallback",
+    }
+
+
+def _highest_think_value(values):
+    non_bool = [v for v in values if isinstance(v, str)]
+    if non_bool:
+        return max(non_bool, key=_thinking_rank)
+    if True in values:
+        return True
+    return values[-1]
+
+
+def think_value(level, options=None):
+    """Map a UI level to a think value supported by the model.
+
+    Without `options`, maps to Ollama's documented safe fallback (low/medium/high),
+    where 'max' and 'xhigh' map to 'high'.
+    With `options` from /api/show, returns a value declared in `options["values"]`,
+    mapping 'max' to the model's highest declared level (e.g. 'xhigh').
+    """
+    if isinstance(options, dict) and isinstance(options.get("values"), list):
+        values = _canonical_thinking_values(options.get("values"))
+        if not values:
+            return None
+        if isinstance(level, bool):
+            exact = next((v for v in values if _same_think_value(v, level)), None)
+            if exact is not None:
+                return exact
+            if level:
+                return _highest_think_value(values)
+            return values[0]
+        raw = str(level or "").strip().lower()
+        if raw:
+            exact = next((v for v in values if _same_think_value(v, raw)), None)
+            if exact is not None:
+                return exact
+            if raw == "max":
+                return _highest_think_value(values)
+            if raw in ("off", "none", "false"):
+                if False in values:
+                    return False
+                return values[0]
+            if raw in ("on", "true"):
+                if True in values:
+                    return True
+                return _highest_think_value(values)
+            # Toggle-only models in the copied Kernel Code slider: the lowest
+            # level means off, every higher level means on.
+            if values and all(isinstance(v, bool) for v in values):
+                if raw in ("low", "minimal"):
+                    return False if False in values else values[0]
+                if raw in ("medium", "high", "xhigh", "max"):
+                    return True if True in values else values[-1]
+        raw_default = options.get("default")
+        if isinstance(raw_default, str):
+            raw_default = raw_default.strip().lower()
+        default = next((v for v in values if _same_think_value(v, raw_default)), None)
+        if default is not None:
+            return default
+        if "medium" in values:
+            return "medium"
+        if True in values:
+            return True
+        return values[-1]
+
+    if isinstance(level, bool):
+        return level
+    normalized = thinking_level(level)
+    return {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}[normalized]
+
+
+def resolve_think_value(model, settings=None, options=None, capabilities=None):
+    """Resolve the API `think` value for a model using per-model settings and /api/show."""
+    settings = settings or {}
+    if options is None:
+        options = model_thinking_options(model)
+    if capabilities is None:
+        capabilities = model_capabilities(model)
+    info = normalize_model_thinking_options(options, capabilities)
+    if info["mode"] == "none" and not info["values"]:
+        return None
+    if info["mode"] == "none" and len(info["values"]) == 1:
+        return info["values"][0]
+    by_model = settings.get("thinking_by_model")
+    key = str(model or "").strip()
+    if isinstance(by_model, dict) and key in by_model:
+        chosen = by_model[key]
+    elif options is not None and options.get("default") is not None:
+        # When the model declares its own default and the user hasn't picked a
+        # level for this model yet, respect the model's declared default.
+        chosen = options.get("default")
+    else:
+        chosen = settings.get("thinking_level")
+    return think_value(chosen, options if options is not None else None)
 
 
 def run_elevated(path, args, on_tick=None, timeout=600):
@@ -831,7 +1343,14 @@ def fetch_manifest():
     data = json.loads(raw)
     if not data.get("version") or not data.get("url"):
         raise RuntimeError("в файле обновления нет версии или ссылки")
+    data["url"] = normalize_update_url(data["url"])
     return data
+
+
+def normalize_update_url(url):
+    """Repository was renamed Kernels -> Kernel; manifests and already
+    released builds may still point at the old name."""
+    return str(url).replace("/kyrylopov/Kernels/", "/kyrylopov/Kernel/")
 
 
 def check_for_update():
@@ -854,6 +1373,14 @@ def _is_exe(path):
         return False
 
 
+def _alt_update_asset_url(url):
+    for wrong, right in (("/KernelAI.exe", "/Kernel.AI.exe"),
+                         ("/Kernel.AI.exe", "/KernelAI.exe")):
+        if str(url).endswith(wrong):
+            return str(url)[: -len(wrong)] + right
+    return str(url)
+
+
 def download_update(info, progress=None):
     """Скачивает новый .exe, проверяет его и возвращает путь к файлу."""
     dest = os.path.join(update_dir(), "Kernel_AI_new.exe")
@@ -862,10 +1389,20 @@ def download_update(info, progress=None):
     expected = (info.get("sha256") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise RuntimeError("обновление отклонено: в манифесте нет корректной SHA-256 суммы")
-    update_url = direct_url(info["url"])
+    update_url = direct_url(normalize_update_url(info["url"]))
     if not update_url.startswith("https://"):
         raise RuntimeError("ссылка обновления должна использовать HTTPS")
-    download_to(update_url, dest, progress, max_bytes=2 * 2**30)
+    try:
+        download_to(update_url, dest, progress, max_bytes=2 * 2**30)
+    except Exception:
+        # Manifests have pointed at KernelAI.exe while the release asset is
+        # Kernel.AI.exe (and vice versa): retry with the other spelling.
+        alt_url = _alt_update_asset_url(update_url)
+        if alt_url == update_url:
+            raise
+        if os.path.exists(dest):
+            os.remove(dest)
+        download_to(alt_url, dest, progress, max_bytes=2 * 2**30)
     if not _is_exe(dest):
         # Google мог прислать страницу с предупреждением: достаём из неё подтверждение и пробуем ещё раз
         with open(dest, "rb") as f:
@@ -925,18 +1462,6 @@ def apply_update_mode(old_path, parent_pid):
                 "Kernel AI", 0x10)
         except Exception:
             pass
-
-
-CONTEXT_HELP_TEXT = (
-    "Контекст: сколько вашего разговора модель «держит в голове» прямо сейчас.\n\n"
-    "Это не лимит программы и не ограничение для вас, а размер рабочей памяти самой модели. "
-    "Индикатор показывает, какая часть уже занята вашими сообщениями, её ответами и прикреплёнными файлами.\n\n"
-    "Когда индикатор почти заполнен, самые старые сообщения перестают учитываться, и модель начинает "
-    "«забывать» начало разговора.\n\n"
-    "Что делать: начать новый чат или увеличить значение в Настройки → «Длина контекста». "
-    "Чем оно больше, тем дольше модель помнит, но тем больше нужно оперативной памяти и тем медленнее ответы.\n\n"
-    "Числа приблизительные."
-)
 
 
 def ensure_vc_redist(progress=None, status=None):
@@ -1013,7 +1538,8 @@ def is_vc_missing_error(returncode):
 def transcribe_wav(wav_path, size, lang):
     exe = find_whisper_exe()
     if not exe:
-        raise RuntimeError("не установлен движок распознавания речи")
+        raise RuntimeError("Whisper не установлен или его файлы изменились. "
+                           "Нажмите на микрофон, чтобы установить его заново.")
     out_base = wav_path[:-4]
     threads = max(2, min(8, (os.cpu_count() or 4) // 2))
     cmd = [exe, "-m", whisper_model_path(size), "-f", wav_path, "-l", lang,
@@ -1042,6 +1568,9 @@ KEEP_ALIVE_OPTIONS = {
 }
 CONTEXT_SIZES = (8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
 CONTEXT_MAX = CONTEXT_SIZES[-1]
+# «Авто» does not grow the context for the sake of the answer beyond this:
+# a 65536 answer limit must not turn a one-word question into 131072 tokens.
+AUTO_ANSWER_RESERVE = 16384
 
 
 def auto_context_limit(prompt_tokens, num_predict, safety=1024):
@@ -1051,12 +1580,28 @@ def auto_context_limit(prompt_tokens, num_predict, safety=1024):
     only what the application has been tested with.
     """
     required = (int(max(0, prompt_tokens) * 1.15)
-                + max(0, int(num_predict or 0))
+                + min(AUTO_ANSWER_RESERVE, max(0, int(num_predict or 0)))
                 + max(0, int(safety)))
     for size in CONTEXT_SIZES:
         if size >= required:
             return size, required
     return CONTEXT_MAX, required
+
+
+def answer_token_limit(context_limit, num_predict, prompt_tokens, must_fit, minimum=256, safety=1024):
+    """Tokens left for the answer, which shares one context with the conversation.
+
+    The answer never takes more than half of the context. It gives way further
+    when that keeps the whole conversation, or when the instructions and the
+    current message (must_fit) would not fit otherwise.
+    """
+    room = context_limit - safety
+    answer = min(num_predict, context_limit // 2)
+    if room - prompt_tokens >= min(answer, AUTO_ANSWER_RESERVE):
+        answer = min(answer, room - prompt_tokens)
+    else:
+        answer = min(answer, room - must_fit)
+    return max(minimum, answer)
 
 
 CTX_OPTIONS = {
@@ -1079,22 +1624,34 @@ def unload_all():
     try:
         with ollama_request("/api/ps", timeout=2) as r:
             models = json.load(r).get("models") or []
-        for m in models:
-            name = m.get("name") or m.get("model")
+    except Exception:
+        return count
+    for m in models:
+        name = m.get("name") or m.get("model")
+        try:
             ollama_request(
                 "/api/generate",
                 data=json.dumps({"model": name, "keep_alive": 0}).encode("utf-8"),
                 timeout=10,
             ).close()
             count += 1
-    except Exception:
-        pass
+        except Exception as exc:
+            log_error(f"выгрузка модели {name}", exc)
     return count
 
 
+# "vision" inside the name of a model (llama3.2-vision) says nothing about the reason of an error
+_NO_IMAGES_RE = re.compile(r"(?<![\w.:/-])(?:images?|vision|multimodal)(?![\w:/-])")
+_NOT_SUPPORTED_RE = re.compile(r"not support|n't support|unsupported|missing data")
+
+
 def friendly_error(text):
+    version = parse_required_ollama_version(text)
+    if version:
+        return (f"модели нужна Ollama версии {version} или новее. Обновить её можно в настройках: "
+                "«О приложении» → «Проверить обновление».")
     low = text.lower()
-    if "image" in low or "vision" in low or "multimodal" in low:
+    if _NO_IMAGES_RE.search(low) and _NOT_SUPPORTED_RE.search(low):
         return "эта модель не умеет работать с картинками. Выберите модель с поддержкой изображений."
     return text
 
@@ -1142,7 +1699,7 @@ def setup_logging():
 _PEM_SECRET_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S)
 _TOKEN_SECRET_RES = [
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-(?!(?:[a-z]{1,15}-)+[a-z]{1,15}(?![\w-]))[A-Za-z0-9_-]{12,}\b"),  # not "sk-fading-circle" in CSS
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -1154,6 +1711,15 @@ _KEY_VALUE_SECRET_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\b"
     r"([\"']?\s*[:=]\s*[\"']?)([^\s\"'&,;]{4,})")
 _BEARER_SECRET_RE = re.compile(r"(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/-]{8,}=*)")
+# The same pairs in source code, where most values are types, names, texts and expressions.
+_CODE_KEY_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\b"
+    r"[\"']?(?:[ \t]*:[ \t]*[\w.|\[\] ]{1,60}(?=[ \t]*=[ \t]*[\"'\w]))?([ \t]*[:=][ \t]*)")  # with a type: "token: str = value"
+_CODE_VALUE_RE = re.compile(r"([\"'])((?:(?!\1)[^\r\n]){4,4096})\1|[^\s\"'`&,;]{4,}")
+_NOT_A_SECRET_RE = re.compile(
+    r"^\$\w+$|\$[({]|\{\{|\{[\w.!:]*\}|^[<\[{].*[>\]}]$|^%\w+%$|%\(|%[sdr]\b|\.{3}$|"  # a variable, a template, a sample
+    r"^[+.,].*[+.,]$|"  # "…token=" + value + "…"
+    r"^#[0-9a-fA-F]{3,8}$|^[a-zA-Z][\w+.-]*://|^[a-zA-Z]:[\\/]|^(?:~|\.{0,2})/(?:[a-z0-9._/-]*|\D*)$")  # a colour, an address, a path
 
 
 def _mask_secret(value):
@@ -1163,18 +1729,94 @@ def _mask_secret(value):
     return value[:4] + "…" + value[-2:]
 
 
-def redact_secrets(text):
-    """Mask common credential shapes in logs. This is best-effort, not a guarantee."""
+def _looks_generated(value):
+    """Generated keys mix letters and digits at random. Names in source code consist of words."""
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", value)
+    letters, digits = sum(map(len, words)), sum(char.isdigit() for char in value)
+    return bool(words) and len(value) >= (8 if digits else 16) and (
+        letters < 3 * len(words) or digits > .4 * len(value))
+
+
+def looks_like_secret(key, value, quoted=True, literal=False):
+    """Tell a real password or key from a type, a name, a text or an expression in source code.
+
+    literal means that an unquoted value is written as is: TOKEN=value or the end of a YAML line.
+    """
+    if re.search(r"[\s…]", value) or len(set(value)) < 3:
+        return False
+    generated = _looks_generated(value)
+    if generated and len(value) >= 16 and re.fullmatch(r"[A-Za-z0-9_.~+/=:-]+", value):
+        return True
+    if _NOT_A_SECRET_RE.search(value):
+        return False
+    digits, letters = any(map(str.isdigit, value)), any(map(str.isalpha, value))
+    named = re.search(r"(?i)pass|pwd|token|secret|key|auth", value)
+    scope = re.fullmatch(r"[a-z]+(\.[a-z0-9-]+)+", value)
+    if quoted:
+        if key.lower() == "token":  # {token: "comment"} is a highlighting rule, not a key
+            return digits and (generated or len(value) >= 16 and not scope)
+        if digits or not letters:
+            return digits
+        if not value.isascii() or scope or named and re.fullmatch(r"[\w.:@#=\[\]/-]+", value):
+            return False
+        return len(value) >= 20 or not (value.isalpha() and (value.islower() or value.isupper() or value.istitle()))
+    if not letters or re.search(r"[()\[\]{}<>|\\]", value):
+        return False
+    if not literal:
+        return generated and not re.search(r"[*?:]", value)
+    if named and re.fullmatch(r"[A-Za-z_][\w.]*", value):
+        return False
+    return digits or re.search(r"^\w+(-\w+)+$|\w[!@#^~](?!=)", value) is not None
+
+
+def _is_auth_header(kind, value):
+    """Real credentials after "Bearer" or "Basic", but not "basic functionality"."""
+    if value.endswith("=") or kind.lower() == "bearer" and any(map(str.isdigit, value)):
+        return True
+    try:
+        return _looks_generated(value) or b":" in base64.b64decode(value, validate=True)
+    except ValueError:
+        return False
+
+
+def _redact_code_pairs(text, mask=_mask_secret):
+    parts, done = [], 0
+    for key in _CODE_KEY_RE.finditer(text):
+        match = _CODE_VALUE_RE.match(text, key.end()) if key.start() >= done else None
+        if not match:
+            continue
+        value, after = match.group(2) or match.group(0), text[match.end():match.end() + 1]
+        if "=" in key.group(2):
+            literal = key.group(2) == "=" and after != ","
+        else:  # "token: uint256" and "password: Uint8Array" are types
+            literal = (after in ("", "\r", "\n") and key.group(1).lower() != "token"
+                       and not (value[0].isupper() and value.isalnum()))
+        if looks_like_secret(key.group(1), value, bool(match.group(1)), literal):
+            start = match.start(2) if match.group(1) else match.start()
+            parts += text[done:start], mask(value)
+            done = start + len(value)
+    return "".join(parts) + text[done:]
+
+
+def redact_secrets(text, code=False, *, mask=_mask_secret):
+    """Mask common credential shapes in logs. This is best-effort, not a guarantee.
+
+    With code=True the text is source code: values that only stand next to a word
+    like "password" stay as they are unless they look like a real secret.
+    """
     text = str(text or "")
     if not text:
         return text
     text = _PEM_SECRET_RE.sub("-----BEGIN PRIVATE KEY----- [СКРЫТО] -----END PRIVATE KEY-----", text)
     for pattern in _TOKEN_SECRET_RES:
-        text = pattern.sub(lambda match: _mask_secret(match.group(0)), text)
+        text = pattern.sub(lambda match: mask(match.group(0)), text)
     text = _BEARER_SECRET_RE.sub(
-        lambda match: match.group(1) + match.group(2) + _mask_secret(match.group(3)), text)
+        lambda match: match.group(1) + match.group(2) + mask(match.group(3))
+        if not code or _is_auth_header(match.group(1), match.group(3)) else match.group(0), text)
+    if code:
+        return _redact_code_pairs(text, mask)
     text = _KEY_VALUE_SECRET_RE.sub(
-        lambda match: match.group(1) + match.group(2) + _mask_secret(match.group(3)), text)
+        lambda match: match.group(1) + match.group(2) + mask(match.group(3)), text)
     return text
 
 
@@ -1192,40 +1834,6 @@ def log_error(where, exc):
         pass
 
 
-_DIAG_LOCK = threading.Lock()
-
-
-def log_diagnostic(where, text):
-    """Full technical details go to their own rotating file, separate from app.log."""
-    try:
-        payload = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} {redact_secrets(where)}\n"
-                   f"{redact_secrets(str(text or '')[:2_000_000])}\n")
-        with _DIAG_LOCK:
-            path = os.path.join(log_dir(), "diagnostics.log")
-            try:
-                if os.path.getsize(path) > 2_000_000:
-                    for number in (2, 1):
-                        source = path + ("" if number == 1 else f".{number - 1}")
-                        target = path + f".{number}"
-                        if os.path.exists(source):
-                            os.replace(source, target)
-            except OSError:
-                pass
-            with open(path, "a", encoding="utf-8") as stream:
-                stream.write(payload)
-    except Exception:
-        pass
-
-
-REGEN_OPTIONS = [
-    ("Другой вариант", "other"),
-    ("Подробнее", "detailed"),
-    ("Короче", "short"),
-    ("Проще", "simple"),
-    ("Точнее, без выдумок", "precise"),
-    ("Креативнее", "creative"),
-    ("Свои пожелания...", "custom"),
-]
 REGEN_TEXT = {
     "other": "Дай другой вариант ответа на мой последний запрос: сделай иначе, чем в предыдущем ответе.",
     "detailed": "Перепиши ответ подробнее: добавь детали, примеры и пояснения.",
@@ -1249,6 +1857,7 @@ TTS_DEFAULT_VOICE = "Денис (мужской)"
 TTS_ENGINE_URL = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"
 TTS_ENGINE_SHA256 = "f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea"
 TTS_VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/{v}/medium/ru_RU-{v}-medium.onnx"
+TTS_VOICE_BYTES = 63_221_984   # все четыре голоса одного размера
 
 
 def tts_dir():
@@ -1269,20 +1878,22 @@ def tts_dir():
 
 
 def find_piper_exe():
-    for root, _, files in os.walk(os.path.join(tts_dir(), "engine")):
-        if "piper.exe" in files:
-            return os.path.join(root, "piper.exe")
-    return None
+    exe, trusted = voice_engine("piper")
+    return exe if trusted else None
 
 
 def tts_voice_path(voice):
     return os.path.join(tts_dir(), "voices", f"ru_RU-{voice}-medium.onnx")
 
 
-def tts_ready(voice):
+def tts_voice_complete(voice):
     path = tts_voice_path(voice)
-    return (bool(find_piper_exe()) and os.path.exists(path) and os.path.getsize(path) > 10 * 2**20
-            and os.path.exists(path + ".json"))
+    return os.path.exists(path) and os.path.getsize(path) == TTS_VOICE_BYTES
+
+
+def tts_ready(voice):
+    return (bool(find_piper_exe()) and tts_voice_complete(voice)
+            and os.path.exists(tts_voice_path(voice) + ".json"))
 
 
 def install_tts(voice, progress_for):
@@ -1290,28 +1901,14 @@ def install_tts(voice, progress_for):
         zpath = os.path.join(tts_dir(), "engine.zip")
         download_first([TTS_ENGINE_URL], zpath, progress_for("Скачиваю движок озвучивания"),
                        max_bytes=512 * 2**20)
-        verify_sha256(zpath, TTS_ENGINE_SHA256)
-        engine = os.path.join(tts_dir(), "engine")
-        staging = engine + ".staging-" + uuid.uuid4().hex
-        os.makedirs(staging, exist_ok=True)
-        try:
-            safe_extract_zip(zpath, staging)
-            if not any(name.lower() == "piper.exe"
-                       for _, _, files in os.walk(staging) for name in files):
-                raise RuntimeError("в загруженном архиве нет программы озвучивания")
-            shutil.rmtree(engine, ignore_errors=True)
-            os.replace(staging, engine)
-            os.remove(zpath)
-        except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
-        if not find_piper_exe():
-            raise RuntimeError("в загруженном архиве нет программы озвучивания")
+        _install_voice_engine("piper", zpath, TTS_ENGINE_SHA256)
     os.makedirs(os.path.join(tts_dir(), "voices"), exist_ok=True)
     onnx = tts_voice_path(voice)
     url = TTS_VOICE_URL.format(v=voice)
-    if not (os.path.exists(onnx) and os.path.getsize(onnx) > 10 * 2**20):
+    if not tts_voice_complete(voice):
         download_first([url], onnx, progress_for("Скачиваю голос"), max_bytes=512 * 2**20)
+        if not tts_voice_complete(voice):
+            raise RuntimeError("файл голоса скачался не полностью")
     if not os.path.exists(onnx + ".json"):
         download_first([url + ".json"], onnx + ".json", max_bytes=10 * 2**20)
 
@@ -1354,20 +1951,6 @@ def tts_clean_text(text):
         if line:
             lines.append(line if line[-1] in ".!?…:;" else line + ".")
     return re.sub(r"\s+", " ", " ".join(lines)).strip()
-
-
-def split_for_tts(text, limit=260):
-    """Режем текст на куски, чтобы озвучка начиналась сразу, а не после обработки всего ответа."""
-    chunks, cur = [], ""
-    for sentence in re.split(r"(?<=[.!?…])\s+", text):
-        if cur and len(cur) + len(sentence) + 1 > limit:
-            chunks.append(cur)
-            cur = sentence
-        else:
-            cur = (cur + " " + sentence).strip()
-    if cur:
-        chunks.append(cur)
-    return chunks
 
 
 def fix_voice_config(voice):
@@ -1435,14 +2018,6 @@ def export_chat_text(chat):
     return "\n".join(lines)
 
 
-SUGGESTIONS = [
-    ("Написать код", "Напиши код, который:"),
-    ("Перевести текст", "Переведи с английского на русский:"),
-    ("Улучшить текст", "Перепиши этот текст, чтобы он звучал лучше:"),
-    ("Краткое содержание", "Сделай краткое содержание этого текста:"),
-]
-
-
 def model_loaded(model):
     """True, если модель уже в памяти Ollama; False, если ещё нет; None, если не удалось узнать."""
     try:
@@ -1497,32 +2072,290 @@ def ollama_standalone_exe():
     return os.path.join(ollama_standalone_dir(), "ollama.exe")
 
 
-def resolve_ollama_standalone():
-    """Return (zip_url, sha256, tag) for the official latest Windows CLI release."""
+def _resolve_release_asset(asset_name, missing_message):
+    """Latest release asset as a dict with url, sha256, tag and size."""
     req = urllib.request.Request(OLLAMA_RELEASES_API, headers={"User-Agent": "KernelAI"})
     with urllib.request.urlopen(req, timeout=30) as response:
         release = json.load(response)
     assets = {
-        item.get("name"): item.get("browser_download_url")
+        item.get("name"): item
         for item in release.get("assets", [])
+        if isinstance(item, dict) and item.get("browser_download_url")
     }
-    zip_url = assets.get(OLLAMA_STANDALONE_ASSET)
-    sums_url = assets.get(OLLAMA_CHECKSUM_ASSET)
-    if not zip_url or not sums_url:
-        raise RuntimeError("в последнем релизе Ollama нет автономного Windows CLI")
+    asset = assets.get(asset_name) or {}
+    sums_asset = assets.get(OLLAMA_CHECKSUM_ASSET) or {}
+    url = asset.get("browser_download_url")
+    sums_url = sums_asset.get("browser_download_url")
+    if not url or not sums_url:
+        raise RuntimeError(missing_message)
     req = urllib.request.Request(sums_url, headers={"User-Agent": "KernelAI"})
     with urllib.request.urlopen(req, timeout=30) as response:
         checksums = response.read().decode("utf-8", "replace")
     expected = ""
     for line in checksums.splitlines():
         digest, sep, name = line.strip().partition("  ")
-        if sep and name.strip().lstrip("./").lower() == OLLAMA_STANDALONE_ASSET \
+        if sep and name.strip().lstrip("./").lower() == asset_name.lower() \
                 and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
             expected = digest.lower()
             break
     if not expected:
         raise RuntimeError("не найдена контрольная сумма автономного CLI Ollama")
-    return zip_url, expected, str(release.get("tag_name") or "")
+    size = asset.get("size")
+    return {"url": url, "sha256": expected, "tag": str(release.get("tag_name") or ""),
+            "size": size if type(size) is int and size > 0 else 0}
+
+
+def resolve_ollama_standalone_full():
+    """Latest official portable Windows CLI release as a dict with url, sha256, tag and size."""
+    return _resolve_release_asset(
+        OLLAMA_STANDALONE_ASSET, "в последнем релизе Ollama нет автономного Windows CLI")
+
+
+def resolve_ollama_setup_full():
+    """Latest official OllamaSetup.exe installer release as a dict with url, sha256, tag and size."""
+    return _resolve_release_asset(
+        OLLAMA_SETUP_ASSET, "в последнем релизе Ollama нет установщика OllamaSetup.exe")
+
+
+def resolve_ollama_standalone():
+    """Return (zip_url, sha256, tag) for the official latest Windows CLI release."""
+    resolved = resolve_ollama_standalone_full()
+    return resolved["url"], resolved["sha256"], resolved["tag"]
+
+
+def ollama_version_key(value):
+    """Comparable key for versions like 'v0.40.25' or '0.40.0-rc1'; None if unparseable."""
+    text = str(value or "").strip().lstrip("vV")
+    match = re.match(r"(\d+(?:\.\d+){0,3})(.*)$", text)
+    if not match:
+        return None
+    numbers = [int(part) for part in match.group(1).split(".")]
+    while len(numbers) < 3:
+        numbers.append(0)
+    suffix = match.group(2).strip(".-_ ")
+    # A plain release sorts after its prereleases (0.40.0 > 0.40.0-rc1).
+    return (tuple(numbers), 0 if suffix else 1, suffix)
+
+
+def ollama_version_compare(left, right):
+    """-1/0/1 for left versus right, or None when either side is unparseable."""
+    a, b = ollama_version_key(left), ollama_version_key(right)
+    if a is None or b is None:
+        return None
+    return (a > b) - (a < b)
+
+
+def parse_required_ollama_version(text):
+    """'model requires ollama version v0.40.25 or newer' -> '0.40.25'."""
+    match = re.search(r"requires ollama version\s+v?(\d+\.\d+\.\d+)", str(text or ""), re.I)
+    return match.group(1) if match else None
+
+
+def server_ollama_version():
+    """Version string of the responding local server, or None."""
+    try:
+        with ollama_request("/api/version", timeout=2) as response:
+            data = json.load(response)
+    except Exception:
+        return None
+    version = str(data.get("version") or "") if isinstance(data, dict) else ""
+    return version or None
+
+
+def installed_ollama_version(exe=None):
+    """Version of an Ollama executable: running server first, then `<exe> --version`."""
+    running = server_ollama_version()
+    if running:
+        return running
+    exe = exe or find_ollama()
+    if not exe or not os.path.isfile(exe):
+        return None
+    startupinfo = None
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+    try:
+        completed = subprocess.run([exe, "--version"], capture_output=True, text=True,
+                                   timeout=10, cwd=HOME, creationflags=NO_WINDOW,
+                                   startupinfo=startupinfo)
+        output = f"{completed.stdout or ''}\n{completed.stderr or ''}"
+    except Exception:
+        return None
+    match = re.search(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", output)
+    return match.group(0) if match else None
+
+
+def is_managed_ollama():
+    """True when find_ollama() resolves to the portable copy this app installed."""
+    exe = find_ollama()
+    if not exe:
+        return False
+    managed = ollama_standalone_exe()
+    try:
+        return os.path.normcase(os.path.abspath(exe)) == os.path.normcase(os.path.abspath(managed))
+    except OSError:
+        return False
+
+
+def stop_managed_ollama():
+    """Stop only the server process this app started; never touch foreign Ollama processes."""
+    global _OLLAMA_PROCESS
+    process = _OLLAMA_PROCESS
+    if process is not None and process.poll() is None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=10)
+        except Exception:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+    _OLLAMA_PROCESS = None
+
+
+def stop_system_ollama_servers(exe):
+    """Stop running servers started from this exact Ollama executable path.
+
+    Used only for a consented system-install update: processes of any other
+    Ollama installation are never touched. Returns how many were stopped.
+    """
+    if psutil is None or not exe:
+        return 0
+    wanted = os.path.normcase(os.path.abspath(exe))
+    stopped = 0
+    for proc in psutil.process_iter(["exe"]):
+        try:
+            path = proc.info.get("exe") or ""
+            if not path or os.path.normcase(os.path.abspath(path)) != wanted:
+                continue
+            proc.terminate()
+            stopped += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+    return stopped
+
+
+def run_ollama_setup(path):
+    """Run the official Ollama installer silently; raise a Russian error on failure."""
+    try:
+        completed = subprocess.run(
+            [str(path), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, cwd=HOME, creationflags=NO_WINDOW, timeout=1800)
+    except PermissionError:
+        raise RuntimeError(
+            "Не удалось запустить установщик Ollama: нужны права администратора. "
+            "Обновите Ollama вручную кнопкой ниже или с сайта ollama.com.")
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось запустить установщик Ollama: {exc}")
+    if completed.returncode not in (0, 3010):
+        if completed.returncode in (5, 740):
+            raise RuntimeError(
+                "Установщик Ollama требует прав администратора. "
+                "Обновите Ollama вручную кнопкой ниже или с сайта ollama.com.")
+        raise RuntimeError(
+            f"Установщик Ollama завершился с кодом {completed.returncode}. "
+            "Попробуйте ещё раз или обновите Ollama вручную с сайта ollama.com.")
+    return completed.returncode
+
+
+def _ollama_app_processes(app_exe, started_after, list_processes):
+    wanted = os.path.normcase(os.path.abspath(app_exe))
+    found = []
+    try:
+        processes = list_processes()
+    except Exception:
+        return found
+    for proc in processes:
+        try:
+            info = proc.info or {}
+            path = info.get("exe") or ""
+            if not path or os.path.normcase(os.path.abspath(path)) != wanted:
+                continue
+            if (info.get("create_time") or 0) < started_after:
+                continue
+            found.append(proc)
+        except Exception:
+            continue
+    return found
+
+
+def wait_and_close_ollama_app(app_exe, started_after, timeout=20.0, respawn_watch=3.0,
+                              interval=0.25, list_processes=None):
+    """Close the Ollama desktop app the installer just launched, and only it.
+
+    The installer's [Run] entry starts the app asynchronously (nowait, no
+    skipifsilent), so the process can appear after the setup process exits.
+    Poll for it (matching the exact executable path and a start time at/after
+    the install), terminate what shows up, then briefly watch for a respawn.
+    Processes started before the install are left alone. Returns True when a
+    process was closed.
+    """
+    if not app_exe:
+        return False
+    if list_processes is None:
+        if psutil is None:
+            return False
+
+        def list_processes():
+            return psutil.process_iter(["exe", "create_time"])
+
+    deadline = time.monotonic() + timeout
+    closed = False
+    while time.monotonic() < deadline:
+        for proc in _ollama_app_processes(app_exe, started_after, list_processes):
+            closed = True
+            try:
+                proc.terminate()
+            except Exception:
+                continue
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            deadline = min(deadline, time.monotonic() + respawn_watch)
+        time.sleep(interval)
+    return closed
+
+
+def replace_ollama(staging, target, verify):
+    """Move a staged Ollama directory into place, rolling back when verify() fails.
+
+    The previous installation is renamed aside (not deleted) until the new
+    one is verified, so a broken update restores the old version untouched.
+    Returns True when the new installation stayed in place.
+    """
+    backup = target + ".prev"
+    if os.path.isdir(backup):
+        shutil.rmtree(backup, ignore_errors=True)
+    had_old = os.path.isdir(target)
+    if had_old:
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except Exception:
+        if had_old and not os.path.exists(target):
+            os.replace(backup, target)
+        raise
+    if verify():
+        if had_old:
+            shutil.rmtree(backup, ignore_errors=True)
+        return True
+    shutil.rmtree(target, ignore_errors=True)
+    if had_old:
+        os.replace(backup, target)
+    return False
 
 
 def disable_ollama_tray():
@@ -1591,7 +2424,7 @@ def start_ollama():
                 startupinfo.wShowWindow = subprocess.SW_HIDE
             process = subprocess.Popen(
                 [exe, "serve"],
-                env={**os.environ, "OLLAMA_HOST": "127.0.0.1:11434"},
+                env={**os.environ, "OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1"},
                 cwd=HOME,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -1629,6 +2462,52 @@ def installed_models():
 
 _MODEL_CAPABILITIES = {}
 _MODEL_THINKING = {}
+_MODEL_TEMPLATE_REASONING = {}
+_MODEL_SHOW = {}
+
+
+def forget_model_info():
+    """Drop everything remembered from /api/show, so that an updated model is read again."""
+    for cache in (_MODEL_CONTEXT_LIMIT, _MODEL_CAPABILITIES, _MODEL_THINKING, _MODEL_TEMPLATE_REASONING, _MODEL_SHOW):
+        cache.clear()
+
+
+def _model_show(model):
+    """One cached /api/show per model (None when the request failed).
+
+    Capabilities, declared thinking values and the template check all read
+    the same response; fetching it three times per chat request could take
+    seconds when the server is slow or unreachable."""
+    key = str(model or "").strip()
+    if key in _MODEL_SHOW:
+        return _MODEL_SHOW[key]
+    try:
+        with ollama_request("/api/show", data=json.dumps({"model": key}).encode("utf-8"), timeout=8) as r:
+            data = json.load(r)
+        if not isinstance(data, dict):
+            data = None
+    except Exception:
+        data = None
+    _MODEL_SHOW[key] = data
+    return data
+
+
+def model_template_supports_reasoning(model):
+    """True when the model's chat template itself reasons (reasoning_effort
+    variable or <think> blocks), even if Ollama declares no 'thinking'
+    capability for its family. Such templates default to a huge effort
+    (e.g. xhigh) unless Ollama is told otherwise."""
+    key = str(model or "").strip()
+    if not key:
+        return False
+    cached = _MODEL_TEMPLATE_REASONING.get(key)
+    if cached is not None:
+        return cached
+    data = _model_show(key)
+    template = str(data.get("template") or "") if isinstance(data, dict) else ""
+    supported = "reasoning_effort" in template or "<think" in template
+    _MODEL_TEMPLATE_REASONING[key] = supported
+    return supported
 
 
 def model_thinking_options(model):
@@ -1641,16 +2520,17 @@ def model_thinking_options(model):
     if not key:
         return None
     cached = _MODEL_THINKING.get(key)
+    if cached is _NO_THINKING_DECLARED:
+        return None
     if cached is not None:
         return {"values": list(cached["values"]), "default": cached.get("default")}
-    try:
-        with ollama_request("/api/show", data=json.dumps({"model": key}).encode("utf-8"), timeout=8) as r:
-            data = json.load(r)
-    except Exception:
-        return None
+    data = _model_show(key)
+    if isinstance(data, dict) and "capabilities" in data and key not in _MODEL_CAPABILITIES:
+        _MODEL_CAPABILITIES[key] = {str(item) for item in (data.get("capabilities") or [])}
     info = data.get("thinking") if isinstance(data, dict) else None
     values = info.get("values") if isinstance(info, dict) else None
     if not isinstance(values, list):
+        _MODEL_THINKING[key] = _NO_THINKING_DECLARED
         return None
     result = {"values": list(values), "default": info.get("default")}
     _MODEL_THINKING[key] = result
@@ -1662,13 +2542,10 @@ def model_capabilities(model):
     key = str(model or "").strip()
     if not key:
         return None
-    if key in _MODEL_CAPABILITIES:
-        return set(_MODEL_CAPABILITIES[key])
-    try:
-        with ollama_request("/api/show", data=json.dumps({"model": key}).encode("utf-8"), timeout=8) as r:
-            data = json.load(r)
-    except Exception:
-        return None
+    cached = _MODEL_CAPABILITIES.get(key)
+    if cached is not None:
+        return set(cached)
+    data = _model_show(key)
     if not isinstance(data, dict) or "capabilities" not in data:
         return None
     capabilities = {str(item) for item in (data.get("capabilities") or [])}
@@ -1677,15 +2554,6 @@ def model_capabilities(model):
 
 
 # ---------- мониторинг системы ----------
-METRICS = [
-    ("cpu_load", "Нагрузка процессора", "ЦП"),
-    ("gpu_load", "Нагрузка видеокарты", "ГПУ"),
-    ("ram", "Загруженность оперативной памяти", "ОЗУ"),
-    ("model", "Где работает модель", "Модель"),
-]
-DEFAULT_METRICS = ["cpu_load", "gpu_load", "ram", "model"]
-
-
 def read_gpu():
     """Нагрузка видеокарты NVIDIA через nvidia-smi (ставится вместе с драйвером)."""
     try:

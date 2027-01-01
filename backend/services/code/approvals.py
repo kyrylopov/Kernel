@@ -21,6 +21,24 @@ class Run:
     response: object | None = None
     approval_seconds: float = 0
     started: float = field(default_factory=time.monotonic)
+    project_identity: str | None = None
+    read_only: bool = True
+    policy_id: str | None = None
+
+    @property
+    def context_scope(self):
+        if self.project_identity is None:
+            return None
+        return self.project_identity + "/" + (self.policy_id or "")
+
+    def check_project(self, fs=None):
+        if self.project_identity is None:
+            return
+        if fs is None:
+            from .project_fs import ProjectFS
+            fs = ProjectFS(self.root)
+        if fs.identity != self.project_identity or fs.policy_id != self.policy_id:
+            raise PermissionError("Папка проекта или .kernelignore изменились. Начните запрос заново.")
 
     def owner(self):
         return {"project_id": self.project_id, "task_id": self.task_id, "run_id": self.run_id}

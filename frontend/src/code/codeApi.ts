@@ -5,6 +5,7 @@ export type Project = {
   id: string;
   name: string;
   path: string;
+  read_only?: boolean;
   missing?: boolean;
   task_count?: number;
   error?: string;
@@ -37,6 +38,8 @@ export type Entry = {
   files?: { name: string }[];
   duration?: number;
   approval?: number;
+  speed?: number;
+  tokens?: number;
 };
 export type FileChange = {
   id: string;
@@ -61,10 +64,6 @@ export type TreeItem = {
   size?: number;
   secret?: boolean;
 };
-export type CodeSettings = {
-  monitoring?: { enabled: boolean; cpu: boolean; gpu: boolean; ram: boolean };
-  ui?: { timings: boolean };
-};
 export type Limits = {
   attachment_bytes: number;
   total_attachment_bytes: number;
@@ -84,22 +83,24 @@ export type Capabilities = {
 type OpenProject = {
   project: Project;
   tasks: TaskSummary[];
+  /* paths of task files that could not be read; they stay on disk untouched */
+  damaged_tasks?: string[];
   task?: Task | null;
 };
 type Bootstrap = {
   projects: Project[];
   active_project_id: string | null;
   tasks: TaskSummary[];
+  damaged_tasks?: string[];
   active_task_id?: string | null;
   model: string | null;
-  settings: CodeSettings;
   limits: Limits;
   ollama: { running: boolean };
 };
 
 export type Reply<T extends object = object> =
   | ({ ok: true; error?: string | null } & T)
-  | { ok: false; error?: string | null; cancelled?: boolean };
+  | { ok: false; error?: string | null; cancelled?: boolean; replaced?: boolean };
 type Rpc<T extends object = object> = Promise<Reply<T>>;
 
 // Match the public Python bridge, including optional parameters. Opening an
@@ -107,8 +108,11 @@ type Rpc<T extends object = object> = Promise<Reply<T>>;
 export interface CodeBridge {
   code_bootstrap(): Rpc<Bootstrap>;
   code_pick_project_folder(): Rpc<OpenProject>;
+  /* agree to open the folder just picked, although it replaced the known one */
+  code_confirm_project_folder(): Rpc<OpenProject>;
   code_close_project(project: string): Rpc;
   code_select_project(project: string): Rpc<OpenProject>;
+  code_set_read_only(project: string, readOnly: boolean): Rpc<{ read_only: boolean }>;
   code_project_tree(
     project: string,
   ): Rpc<{ tree: TreeItem[]; errors?: string[] }>;
@@ -116,7 +120,6 @@ export interface CodeBridge {
     project: string,
     path: string,
   ): Rpc<{ text: string; truncated?: boolean }>;
-  code_list_tasks(project: string): Rpc<{ tasks: TaskSummary[] }>;
   code_create_task(project: string, title?: string | null): Rpc<{ task: Task }>;
   code_select_task(project: string, task: string): Rpc<{ task: Task }>;
   code_get_task(project: string, task: string): Rpc<{ task: Task }>;
@@ -125,30 +128,31 @@ export interface CodeBridge {
     task: string,
     title: string,
   ): Rpc<{ task: Task }>;
-  code_delete_task(project: string, task: string): Rpc;
+  code_delete_task(project: string, task: string): Rpc<{ archived: boolean }>;
+  code_preview_archives(
+    project: string,
+    task: string | null,
+  ): Rpc<{ count: number; bytes: number; request_id: string | null; skipped: number }>;
+  code_purge_archives(
+    project: string,
+    request: string,
+    approved: boolean,
+  ): Rpc<{ removed: number }>;
+  code_clear_history(project: string, task: string): Rpc<{ task: Task }>;
   code_set_model(id: string): Rpc<{ model: string }>;
-  code_get_settings(): Rpc<{ settings: CodeSettings }>;
   code_model_capabilities(model?: string | null): Rpc<Capabilities>;
-  code_update_settings(patch: CodeSettings): Rpc<{ settings: CodeSettings }>;
   code_get_model(): Rpc<{ model: string | null }>;
   code_refresh_models(): Rpc<{
     models: CodeModel[];
     running: boolean;
     installed?: string[];
   }>;
-  code_model_status(): Rpc<{
-    model: string | null;
-    running: boolean;
-    installed: string[];
-    available: boolean;
-    missing: boolean;
-  }>;
   code_send(
     project: string,
     task: string,
     text: string,
     attachments?: Attachment[],
-  ): Rpc<{ task_id: string; run_id: string }>;
+  ): Rpc<{ task_id: string; run_id: string; display_text?: string }>;
   code_stop(task: string): Rpc<{ stopped: boolean }>;
   code_approve(request: string, approved: boolean): Rpc;
   code_run_command(
@@ -213,6 +217,9 @@ export interface CodeEvents {
     elapsed?: number;
     approval?: number;
     reason?: string;
+    speed?: number | null;
+    eval_count?: number | null;
+    eval_seconds?: number | null;
   };
   code_context: Context;
   code_approval_request: Approval;
@@ -230,6 +237,7 @@ export interface CodeEvents {
     command_id: string;
     code: number | null;
     read_error?: boolean;
+    cleanup_error?: boolean;
     timed_out?: boolean;
     cancelled?: boolean;
     duration?: number;

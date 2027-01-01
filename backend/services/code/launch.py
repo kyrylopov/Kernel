@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .project_fs import ProjectFS, exact_child
+from .project_fs import ProjectFS
 
 
 def powershell():
@@ -21,22 +21,20 @@ def powershell():
 def python_command(root):
     root = Path(root).resolve()
     frozen = getattr(sys, "frozen", False)
-    for folder in (".venv", "venv", "env"):
-        for rel in ("Scripts/python.exe", "bin/python"):
-            path = root / folder / rel
-            if path.is_file():
-                path = exact_child(root, f"{folder}/{rel}", must_exist=True)
-                if frozen and os.path.samefile(path, sys.executable):
-                    raise PermissionError("Нельзя использовать приложение как интерпретатор Python.")
-                return (str(path),)
-    if not frozen and Path(sys.executable).name.lower().startswith("python"):
+    # The sandbox never runs interpreters supplied in a selected project's .venv.
+    if (not frozen and Path(sys.executable).name.lower().startswith("python")
+            and not Path(sys.executable).resolve().is_relative_to(root)):
         return (sys.executable,)
-    for name in ("py.exe", "python.exe", "python3", "python"):
-        executable = shutil.which(name)
-        if executable and not (frozen and os.path.samefile(executable, sys.executable)):
+    # Windows keeps empty python.exe files there. They only open Microsoft Store and cannot be checked.
+    folders = os.pathsep.join(folder for folder in os.environ.get("PATH", "").split(os.pathsep)
+                              if not folder.rstrip("\\/").lower().endswith("\\microsoft\\windowsapps"))
+    for name in ("python.exe", "python3", "python", "py.exe"):
+        executable = shutil.which(name, path=folders)
+        if (executable and not Path(executable).resolve().is_relative_to(root)
+                and not (frozen and os.path.samefile(executable, sys.executable))):
             executable = str(Path(executable).absolute())
             return (executable, "-3") if name == "py.exe" else (executable,)
-    raise RuntimeError("Python не найден. Установите Python или создайте окружение проекта.")
+    raise RuntimeError("Python не найден. Для изоляции требуется системный Python вне проекта.")
 
 
 def _identity(path):

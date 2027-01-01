@@ -668,7 +668,7 @@ def check_code(js, wait, api, project):
     assert pid == state["projects"][0]["id"] and tid == state["tasks"][0]["id"]
     assert api._code_store.task_path(pid, tid).is_file()
     js("document.querySelector('.kc-tasks .kc-side-action').click()")
-    wait("document.querySelectorAll('.float-menu[role=menu] [role=menuitem]').length===2")
+    wait("document.querySelectorAll('.float-menu[role=menu] [role=menuitem]').length===3")
     js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
     wait("!document.querySelector('.float-menu[role=menu]')")
     print("Empty Code -> open folder -> create and persist task verified", flush=True)
@@ -695,6 +695,13 @@ def check_code(js, wait, api, project):
     assert js("document.querySelector('#codeWorkspace').scrollWidth <= document.querySelector('#codeWorkspace').clientWidth")
     js("document.querySelector('#codeFileTree .kc-tree-row').click()")
     wait("document.querySelector('.kc-file')?.textContent === 'only in project'")
+    assert js("document.getElementById('codeReadOnly').getAttribute('aria-pressed')==='true'")
+    if not api.developer_settings["force_offline"]:
+        js("document.getElementById('codeReadOnly').click()")
+        wait("!!document.querySelector('.modal-actions .danger')")
+        assert js("document.activeElement===document.querySelector('.modal-actions button')")
+        js("document.querySelector('.modal-actions .danger').click()")
+        wait("document.getElementById('codeReadOnly').getAttribute('aria-pressed')==='false'")
     js("document.querySelectorAll('[data-code-prompt]')[4].click()")
     wait("document.querySelector('#codeInput').value.length > 0 && !document.querySelector('#codeSend').disabled")
     js("document.getElementById('codeSend').click()")
@@ -929,6 +936,9 @@ if __name__=="__main__":
         from contextlib import ExitStack
         with ExitStack() as stack:
             fixture = os.environ.get("TEST_AGENT") == "1"
+            if fixture:
+                stack.enter_context(patch("backend.services.code.local_model.require_local_model",
+                                          return_value="test"))
             stack.enter_context(patch.object(KernelAPI, "get_metrics", lambda self: {
                 "cpu_load": "8%", "gpu_load": "10%", "ram": "53%",
             }))

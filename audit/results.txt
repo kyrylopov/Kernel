@@ -1,0 +1,235 @@
+Kernel Code 2.0.16  |  2026-12-30  |  Windows
+Сводный протокол  •  Пройдены 140 уникальных проверок
+Python 3.12.16  •  Node.js 24.24.0
+
+В протоколе приведены имена тестов и результаты итоговых прогонов.
+Из вывода исключены трассировки ожидаемых ошибок чтения синтетических
+повреждённых задач. В разделе Python они завершились со статусом ok.
+
+1. Python, первый этап  •  102 уникальных теста
+python -I -B -X utf8 audit/run_checks.py --fixtures
+Ran 102 tests in 37.626s
+
+OK (skipped=3)
+Python audit events: fixture connections=11, child processes=20, blocked=0
+Три теста файловых ссылок пропущены из-за ограничений песочницы Windows.
+Для них отдельно выполнено следующее
+python -I -B -X utf8 audit/run_checks.py --links
+Ran 3 tests in 0.081s
+
+OK
+Python audit events: fixture connections=0, child processes=2, blocked=0
+
+PASS           test_code_agent.TestCodeAgent.test_action_fallback_after_http_400
+PASS           test_code_agent.TestCodeAgent.test_agent_snapshot_events_and_untrusted_read
+PASS           test_code_agent.TestCodeAgent.test_answer_limit_never_takes_the_whole_context
+PASS           test_code_agent.TestCodeAgent.test_approved_changes_and_rollback
+PASS           test_code_agent.TestCodeAgent.test_attachments_limits_and_vision
+PASS           test_code_agent.TestCodeAgent.test_damaged_task_is_reported_and_the_project_opens
+PASS           test_code_agent.TestCodeAgent.test_denied_processes_never_start
+PASS           test_code_agent.TestCodeAgent.test_folder_swapped_after_the_question_is_not_opened
+PASS           test_code_agent.TestCodeAgent.test_mock_never_starts_ollama_or_executes
+PASS           test_code_agent.TestCodeAgent.test_model_corrects_a_rejected_answer
+PASS           test_code_agent.TestCodeAgent.test_multiple_unsupported_options_only_retry_before_stream
+PASS           test_code_agent.TestCodeAgent.test_ordinary_code_is_written_and_a_real_key_is_not
+PASS           test_code_agent.TestCodeAgent.test_private_open_and_checked_ownership
+PASS           test_code_agent.TestCodeAgent.test_recreated_folder_opens_after_consent_and_keeps_tasks
+PASS           test_code_agent.TestCodeAgent.test_rejected_answers_are_limited
+PASS           test_code_agent.TestCodeAgent.test_step_limit_and_incomplete_stream
+PASS           test_code_agent.TestCodeAgent.test_stop_before_headers_drops_and_closes_late_response
+PASS           test_code_agent.TestCodeAgent.test_stop_denies_and_invalidates_request
+PASS           test_code_agent.TestCodeAgent.test_successful_tool_does_not_hide_an_earlier_error
+PASS           test_code_agent.TestCodeAgent.test_terminal_controls_follow_selected_task_but_manual_commands_follow_project
+PASS           test_code_agent.TestCodeAgent.test_unconfirmed_stop_reports_failure
+PASS           test_code_agent.TestProtocol.test_action_token_and_quoted_examples
+PASS           test_code_agent.TestProtocol.test_malformed_stream_and_limits
+PASS           test_code_agent.TestProtocol.test_strict_approval_timeout_and_one_use
+PASS           test_code_agent.TestProtocol.test_strict_schema
+PASS           test_code_changes.TestCodeChanges.test_competing_tasks_and_revert_sequence
+PASS           test_code_changes.TestCodeChanges.test_conflict_after_revert_preview_and_historical_diff
+PASS           test_code_changes.TestCodeChanges.test_create_and_directory
+PASS           test_code_changes.TestCodeChanges.test_directory_delete_and_restore
+PASS           test_code_changes.TestCodeChanges.test_edit_diff_revert_preserves_bytes
+PASS           test_code_changes.TestCodeChanges.test_interruption_after_replace_can_be_reversed
+PASS           test_code_changes.TestCodeChanges.test_interruption_before_replace_can_close_journal
+PASS           test_code_changes.TestCodeChanges.test_missing_and_corrupt_backup_do_not_touch_destination
+PASS           test_code_changes.TestCodeChanges.test_overwrite_requires_complete_current_read
+PASS           test_code_changes.TestCodeChanges.test_plan_cannot_be_forged_reused_or_cancelled
+PASS           test_code_changes.TestCodeChanges.test_protected_paths
+PASS           test_code_changes.TestCodeChanges.test_reject_stale_read_and_preview
+PASS           test_code_changes.TestCodeChanges.test_rename_checks_both_ends
+PASS           test_code_store.TestCodeStore.test_close_reopen_identity
+PASS           test_code_store.TestCodeStore.test_corruption_and_io_errors_preserve_previous_state
+PASS           test_code_store.TestCodeStore.test_damaged_task_does_not_hide_the_others
+PASS           test_code_store.TestCodeStore.test_delete_and_stale_task
+PASS           test_code_store.TestCodeStore.test_history_retained_across_400_messages_and_size_failure
+PASS           test_code_store.TestCodeStore.test_persistence
+PASS (--links) test_code_store.TestCodeStore.test_project_directory_redirect
+PASS           test_code_store.TestCodeStore.test_reject_bad_id_and_internal_project
+PASS           test_code_store.TestCodeStore.test_replaced_folder_opens_only_when_the_user_accepts_it
+PASS (--links) test_project_fs.TestProjectFS.test_directory_link
+PASS           test_project_fs.TestProjectFS.test_exact_resolution
+PASS (--links) test_project_fs.TestProjectFS.test_linked_files
+PASS           test_project_fs.TestProjectFS.test_project_kept_in_a_folder_with_an_ordinary_name
+PASS           test_project_fs.TestProjectFS.test_replaced_project_and_walk_errors
+PASS           test_project_fs.TestProjectFS.test_search_summary_and_limits
+PASS           test_project_fs.TestProjectFS.test_secrets_and_ignored_folders
+PASS           test_project_fs.TestSecrets.test_ordinary_code_is_left_alone
+PASS           test_project_fs.TestSecrets.test_real_secrets_are_hidden
+PASS           test_code_terminal.CodeTerminalTests.test_agent_command_status_and_task_selection
+PASS           test_code_terminal.CodeTerminalTests.test_agent_launch_without_window_reuse_and_stop_approval
+PASS           test_code_terminal.CodeTerminalTests.test_approved_verification_runs_only_displayed_commands
+PASS           test_code_terminal.CodeTerminalTests.test_background_owner_reuse_and_history_cleanup
+PASS           test_code_terminal.CodeTerminalTests.test_batch_file_and_arguments_with_spaces
+PASS           test_code_terminal.CodeTerminalTests.test_bounded_long_line_empty_lines_and_redaction
+PASS           test_code_terminal.CodeTerminalTests.test_exit_status_both_pipes_and_environment
+PASS           test_code_terminal.CodeTerminalTests.test_frozen_interpreter_and_project_environment
+PASS           test_code_terminal.CodeTerminalTests.test_launch_rechecks_target_after_consent
+PASS           test_code_terminal.CodeTerminalTests.test_manual_approval_ownership_and_project_close
+PASS           test_code_terminal.CodeTerminalTests.test_microsoft_store_stub_is_not_python
+PASS           test_code_terminal.CodeTerminalTests.test_python_launch_arguments_early_exit_and_html
+PASS           test_code_terminal.CodeTerminalTests.test_shutdown_stops_parent_and_descendant_without_psutil
+PASS           test_code_terminal.CodeTerminalTests.test_tests_changed_before_and_between_verification_steps
+PASS           test_code_terminal.CodeTerminalTests.test_timeout_and_cancelled_run
+PASS           test_code_terminal.CodeTerminalTests.test_worker_start_failure_leaves_no_running_process
+PASS           test_workspaces.Workspaces.test_code_bootstrap_retries_failed_storage_without_restarting_chat
+PASS           test_workspaces.Workspaces.test_isolation_and_reload
+PASS           test_workspaces.Workspaces.test_shared_local_transport_has_distinct_prompts_and_stores
+PASS           test_contract.ContractTests.test_local_bundle
+PASS           test_shared.SharedTests.test_only_local_entry
+PASS           test_shared.SharedTests.test_logs_and_settings
+PASS           test_shared.SharedTests.test_ollama_boundary
+PASS           test_shared.SharedTests.test_attachment_limits
+PASS           test_stream_stop.TransportStopTests.test_stop_during_silent_body
+PASS           test_stream_stop.TransportStopTests.test_stop_during_silent_prefill_without_external_close
+PASS           test_stream_stop.TransportStopTests.test_stop_via_registered_socket_shutdown
+PASS           test_stream_stop.UnfinishedLineTests.test_error_body_without_newline
+PASS           test_stream_stop.UnfinishedLineTests.test_long_line_in_two_pieces
+PASS           test_stream_stop.UnfinishedLineTests.test_stop_in_the_middle_of_a_line
+PASS           test_stream_stop.KernelCodeTransportTests.test_big_file_write_arrives_in_two_pieces
+PASS           test_stream_stop.KernelCodeTransportTests.test_model_without_tools_uses_the_fallback_protocol
+PASS           test_contract.ContractTests.test_bridge_methods_and_payloads
+PASS           checks.AuditChecks.test_attachment_history_is_task_scoped
+PASS           checks.AuditChecks.test_cancel_one_of_two_waiters
+PASS           checks.AuditChecks.test_delete_keeps_file_snapshots_but_removes_messages
+PASS           checks.AuditChecks.test_denial_ends_batch
+PASS           checks.AuditChecks.test_each_mutation_requests_consent
+PASS           checks.AuditChecks.test_expired_request_leaves_no_change
+PASS           checks.AuditChecks.test_mock_manual_terminal_still_requires_consent
+PASS           checks.AuditChecks.test_offline_blocks_model_and_manual_terminal
+PASS           checks.AuditChecks.test_one_consent_per_edit_in_batch
+PASS           checks.AuditChecks.test_pending_recovery_survives_delete_request
+PASS           checks.AuditChecks.test_prompt_and_read_history_scope
+PASS           checks.AuditChecks.test_technical_log_on_normal_run_and_diagnostic
+PASS           checks.AuditChecks.test_window_guard_blocks_operations_before_ready
+
+Дополнительный прогон без дочерних процессов и подключения к сокетам
+python -I -B -X utf8 audit/run_checks.py
+Ran 78 tests in 25.651s
+
+OK (skipped=1)
+Python audit events: fixture connections=0, child processes=0, blocked=0
+В этом прогоне пропущена проверка жёстких ссылок. Она вошла в --links.
+Повторные прогоны не увеличивают число уникальных тестов.
+Счётчики относятся к событиям основного процесса Python.
+
+2. Интерфейс  •  21 тест
+Из папки frontend
+node --test --test-reporter=spec tests/code.test.mjs tests/text.test.mjs
+✔ a fresh app launch opens a new Code chat but keeps saved projects in the sidebar (51.6238ms)
+✔ a recreated project folder opens only after a question and keeps its tasks (17.877ms)
+✔ damaged task files are named, the rest of the project opens (6.0001ms)
+✔ the context ring follows each model call, including partial and missing counters (30.9763ms)
+✔ context stays with its task, model and original request settings (7.3451ms)
+✔ the initial draft survives folder cancellation and goes to a new task (5.7599ms)
+✔ double send, early callbacks, switching and stopping the owner (5.2744ms)
+✔ negative replies preserve drafts and changes are accepted only once (5.8176ms)
+✔ manual terminal approval reaches the UI before the RPC resolves, clear keeps a running command (10.2445ms)
+✔ terminal events and visibility follow the task as well as the project (5.3199ms)
+✔ lists keep their numbers, stay whole and can be nested (12.2309ms)
+✔ headings of every level, quotes and tables (5.0165ms)
+✔ asterisks in code and formulas stay, a link shows its address (1.5651ms)
+✔ HTML of an answer is always shown as text (9.6217ms)
+✔ a mentioned <think> tag does not hide the answer (1.2207ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1725.5477
+
+Из корня проекта
+node --test --test-reporter=spec audit/approval_ui.mjs
+✔ focus starts on Deny and the preview shows plain text (66.6756ms)
+✔ Escape declines the request (26.5433ms)
+✔ a double click only answers once (10.52ms)
+✔ an expired request disables the Allow button (9.1345ms)
+✔ inactive workspace cannot approve a pending request (9.4032ms)
+✔ a stopping run cannot approve a pending request (7.4634ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1361.9717
+
+3. Сверка локальной сборки и метаданных
+UI stamp matches: True
+source: c990e0bac3e779311eb20484be4ea228150663ac8bfbf7ace5a9d66647fa0d9a
+bundle: af4941496b427be446e9bdd0710fe4ebd1c67ae88411eec93fa9873f6d6d6330
+Dependency stamp matches: True
+
+v24.24.0
+locked 113 with integrity 113 present 63 mismatch [] missing non-optional []
+FileVersion ProductVersion OriginalFilename
+----------- -------------- ----------------
+2.0.16      2.0.16         Kernel AI.exe
+5D7CBDDFA548242D89957D984BB52C29B76C4F50D001D2DE7E315013A9F56D58
+5d7cbddfa548242d89957d984bb52c29b76c4f50d001d2de7e315013a9f56d58  Kernel AI.exe
+
+Список отслеживаемых файлов и хеши зафиксированы в manifest.sha256.
+
+4. Дополнительный этап Python  •  17 уникальных тестов, 3 прогона
+python -I -B -X utf8 audit/run_checks.py --recovery
+Прогон 1
+Ran 17 tests in 5.424s
+
+OK
+Python audit events: fixture connections=0, child processes=0, blocked=0
+
+Прогон 2
+Ran 17 tests in 6.689s
+
+OK
+Python audit events: fixture connections=0, child processes=0, blocked=0
+
+Прогон 3
+Ran 17 tests in 6.534s
+
+OK
+Python audit events: fixture connections=0, child processes=0, blocked=0
+
+PASS (3/3)     recovery_checks.Lifecycle.test_change_to_mock_while_waiting_cancels_edit
+PASS (3/3)     recovery_checks.Lifecycle.test_close_project_during_consent_preserves_task
+PASS (3/3)     recovery_checks.Lifecycle.test_concurrent_proposals_keep_first_confirmed_version
+PASS (3/3)     recovery_checks.Lifecycle.test_delete_while_waiting_keeps_other_task_live
+PASS (3/3)     recovery_checks.Lifecycle.test_failed_action_history_keeps_committed_file_recoverable
+PASS (3/3)     recovery_checks.Lifecycle.test_initial_save_error_releases_task_for_retry
+PASS (3/3)     recovery_checks.Lifecycle.test_offline_transition_rechecks_command_permission
+PASS (3/3)     recovery_checks.Lifecycle.test_shutdown_invalidates_pending_request
+PASS (3/3)     recovery_checks.Rollback.test_finish_journal_after_interruption_after_restore
+PASS (3/3)     recovery_checks.Rollback.test_recovery_preserves_subsequent_manual_edit
+PASS (3/3)     recovery_checks.Rollback.test_retry_after_interruption_before_restore
+PASS (3/3)     window_checks.WindowGuardChecks.test_microphone_requires_current_consent_and_app_origin
+PASS (3/3)     window_checks.WindowGuardChecks.test_navigation_registration_failure_closes_window
+PASS (3/3)     window_checks.WindowGuardChecks.test_navigation_stays_on_entry_document
+PASS (3/3)     window_checks.WindowGuardChecks.test_new_window_request_is_consumed
+PASS (3/3)     window_checks.WindowGuardChecks.test_trust_starts_after_registration_and_reload_keeps_single_handlers
+PASS (3/3)     window_checks.WindowGuardChecks.test_unexpected_initial_document_keeps_bridge_disabled
+
+Суммарно 119 проверок Python и 21 проверка интерфейса на Node.js.
+Проверки WebView2 в этом разделе выполнены на имитации событий окна.

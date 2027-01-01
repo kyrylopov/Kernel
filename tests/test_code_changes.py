@@ -169,6 +169,60 @@ class TestCodeChanges(unittest.TestCase):
         self.undo(change)
         self.assertEqual((folder / "nested/file").read_bytes(), b"foo\x00bar")
 
+    @unittest.skipUnless(os.name == "nt", "Windows user DPAPI")
+    def test_protected_backup_failure_stops_before_project_write(self):
+        plan = self.preview(content="different")
+        with patch("backend.storage.code_backup._dpapi", side_effect=OSError("unavailable")):
+            with self.assertRaises(RuntimeError):
+                self.changes.apply_mutation(plan)
+        self.assertEqual(self.file.read_bytes(), self.before)
+        self.assertFalse(self.journal())
+
+    @unittest.skipUnless(os.name == "nt", "Windows user DPAPI")
+    def test_protected_backup_multiblock_and_empty_file(self):
+        directory = self.root / "example"
+        directory.mkdir()
+        data = (b"example backup block\n" * 80000) + b"\x00"
+        (directory / "bytes").write_bytes(data)
+        (directory / "empty").write_bytes(b"")
+        change = self.commit("delete_path", "example")
+        backup = self.store.backup_path(self.pid, self.tid, change["id"], "before") / "bytes"
+        stored = backup.read_bytes()
+        self.assertNotIn(data[:64], stored)
+        backup.write_bytes(stored[:-1])
+        with self.assertRaises(RuntimeError):
+            self.changes.preview_revert(change["id"])
+        self.assertFalse(directory.exists())
+        backup.write_bytes(stored)
+        self.undo(change)
+        self.assertEqual((directory / "bytes").read_bytes(), data)
+        self.assertEqual((directory / "empty").read_bytes(), b"")
+
+    @unittest.skipUnless(os.name == "nt", "Windows user DPAPI")
+    def test_legacy_plaintext_backups_can_still_revert(self):
+        change = self.commit(content="changed")
+        task = self.store.get_task(self.pid, self.tid)
+        task["changes"][0].pop("backup_format")
+        for side, data in [("before", self.before), ("after", self.file.read_bytes())]:
+            self.store.backup_path(self.pid, self.tid, change["id"], side).write_bytes(data)
+        self.store.save_task(task)
+        self.undo(change)
+        self.assertEqual(self.file.read_bytes(), self.before)
+
+    def test_exclusions_cover_parent_changes_and_pending_writes(self):
+        (self.root / "folder").mkdir()
+        (self.root / "folder" / "hidden").write_bytes(b"fixture")
+        plan = self.preview(content="different")
+        (self.root / ".kernelignore").write_bytes(b"folder/hidden\nmain.py\n")
+        with self.assertRaises(RuntimeError):
+            self.changes.apply_mutation(plan)
+        self.assertEqual(self.file.read_bytes(), self.before)
+        self.changes = Changes(self.store, self.pid, self.tid)
+        for name in ("folder", "folder/hidden", ".kernelignore", "main.py"):
+            with self.assertRaises(PermissionError):
+                self.preview("delete_path", name)
+        self.assertFalse(self.journal())
+
     def test_protected_paths(self):
         for rel in (".", "../x", "/x", ".env", ".git/config", "folder/.ssh/key"):
             with self.subTest(path=rel), self.assertRaises(PermissionError):

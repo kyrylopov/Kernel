@@ -93,7 +93,11 @@ export function SidebarNavigation() {
         aria-expanded="false"
         data-tip={tr("Меню")}
       >
-        <span aria-hidden="true">•••</span>
+        <svg className="ico dots-ico" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
+          <circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" />
+        </svg>
       </Button>
     </nav>
   );
@@ -138,7 +142,7 @@ export function Sidebar() {
           </SidebarListButton>
           <div className="sidebar-chats">
             <div className="sidebar-chats-heading">
-              <span>ВАШИ ЧАТЫ</span>
+              <span>Ваши чаты</span>
             </div>
             <div className="sidebar-chat-list" id="sidebarChatList">
               <div className="sidebar-empty">Здесь появятся ваши разговоры</div>

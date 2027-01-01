@@ -11,14 +11,19 @@ const EN: Record<string, string> = {
   "Низкий": "Low",
   "Средний": "Medium",
   "Высокий": "High",
+  "Очень высокий": "Very high",
   "Максимальный": "Maximum",
+  "Минимальный": "Minimal",
+  "Выкл": "Off",
+  "Вкл": "On",
+  "Рассуждения": "Reasoning",
+  "Рассуждал {n} с": "Thought for {n} s",
   "Максимум модели": "Model maximum",
   "Системная инструкция для чата": "Chat system prompt",
   "Показывать рассуждения модели": "Show model reasoning",
   "Лимит ответа в токенах": "Response token limit",
   "Ответы в чате": "Chat responses",
   "Лимит диктовки": "Dictation limit",
-  "Применяется к моделям с поддержкой рассуждений.": "For models that support reasoning.",
   "Например, отвечай кратко и приводи примеры": "For example, be concise and include examples",
   "Ранние сообщения не вошли в контекст": "Earlier turns omitted from context",
   "Достигнут лимит ответа": "Response limit reached",
@@ -36,7 +41,6 @@ const EN: Record<string, string> = {
   "Объясни простыми словами": "Explain in simple terms",
   "Помоги с кодом": "Help me code",
   "Составь план": "Make a plan",
-  "Можно прикрепить до 50 файлов.": "Attach up to 50 files.",
   "2 мин": "2 min",
   "5 мин": "5 min",
   "10 мин": "10 min",
@@ -53,11 +57,9 @@ const EN: Record<string, string> = {
   "Новый чат": "New chat",
   "Ваши чаты": "Your chats",
   Чаты: "Chats",
-  "ВАШИ ЧАТЫ": "YOUR CHATS",
   "Здесь появятся ваши разговоры": "Your conversations will appear here",
   ЦП: "CPU",
   ГП: "GPU",
-  ГПУ: "GPU",
   ОЗУ: "RAM",
   "Загрузка процессора": "CPU load",
   "Загрузка видеокарты": "GPU load",
@@ -80,7 +82,6 @@ const EN: Record<string, string> = {
   "Голосовой ввод": "Voice input",
   Отправить: "Send",
   Остановить: "Stop",
-  "Локальная обработка": "Processed locally",
   "Установить Ollama": "Install Ollama",
   Обновить: "Refresh",
   "Обновлён список моделей": "Model list updated",
@@ -129,7 +130,6 @@ const EN: Record<string, string> = {
   Процессор: "Processor",
   Видеокарта: "Graphics card",
   "Оперативная память": "Memory (RAM)",
-  "Где работает модель": "Where the model runs",
   Ответы: "Replies",
   "Стиль ответов": "Reply style",
   "Баланс точности и креативности.": "Balance between accuracy and creativity.",
@@ -138,8 +138,6 @@ const EN: Record<string, string> = {
   Креативнее: "Creative",
   Сбалансированно: "Balanced",
   "Длина контекста": "Context length",
-  "Сколько текста модель удерживает в разговоре.":
-    "How much text the model keeps in a conversation.",
   "Авто (по умолчанию)": "Auto (default)",
   "Держать модель в памяти": "Keep model in memory",
   "Как долго модель остаётся загруженной после ответа.":
@@ -155,7 +153,6 @@ const EN: Record<string, string> = {
   "Выгрузить все загруженные модели прямо сейчас.":
     "Unload all loaded models right now.",
   Освободить: "Free up",
-  "Оперативная память ": "Memory ",
   "Качество распознавания": "Recognition quality",
   "Whisper распознаёт речь локально на вашем компьютере.":
     "Whisper recognizes speech locally on your computer.",
@@ -169,8 +166,8 @@ const EN: Record<string, string> = {
     "Reveals testing controls and shows the DEV badge next to the app name.",
   "Автоматически увеличивается по мере заполнения чата и при загрузке больших файлов.":
     "Automatically expands as the conversation grows or large files are attached.",
-  "Максимальная длина ответа. Модель учитывает этот лимит при генерации.":
-    "Maximum reply length. The model follows this limit when generating.",
+  "Максимальная длина ответа. Ответ занимает не больше половины длины контекста, поэтому большие значения работают только с большим контекстом.":
+    "Maximum reply length. A reply takes at most half of the context length, so large values only work with a large context.",
   "Язык речи": "Speech language",
   Русский: "Russian",
   Авто: "Auto",
@@ -219,7 +216,6 @@ const EN: Record<string, string> = {
   Озвучить: "Read aloud",
   Повторить: "Retry",
   Изменить: "Edit",
-  "Нет моделей — откройте «Модели»": 'No models — open "Models"',
   "Модели не найдены.": "No models found.",
   "Проверьте наличие models.json рядом с main.py.":
     "Make sure models.json is next to main.py.",
@@ -231,12 +227,10 @@ const EN: Record<string, string> = {
   "{name} будет удалена с компьютера.":
     "{name} will be removed from your computer.",
   "Модель удалена": "Model deleted",
-  "Загрузка модели началась": "Model download started",
   Действия: "Actions",
   "Действия с чатом «{title}»": 'Actions for chat "{title}"',
   "История пуста или ничего не найдено.":
     "History is empty or nothing was found.",
-  "{n} сообщений": "{n} messages",
   Открыть: "Open",
   Имя: "Rename",
   Экспорт: "Export",
@@ -244,7 +238,6 @@ const EN: Record<string, string> = {
   "Сначала установите или выберите модель.": "Install or select a model first.",
   "Думаю…": "Thinking…",
   "{n} ток/с": "{n} tok/s",
-  " · контекст ~{n} токенов": " · context ~{n} tokens",
   "Ошибка: {e}": "Error: {e}",
   "Whisper готов к работе.": "Whisper is ready.",
   "При первом использовании компоненты будут скачаны.":
@@ -260,12 +253,6 @@ const EN: Record<string, string> = {
     "Couldn't load the model catalogue. Check models.json and the error log.",
   "Ollama подключена": "Ollama connected",
   "Ollama не запущена": "Ollama is not running",
-  "Ollama не установлена. Её можно установить со страницы моделей.":
-    "Ollama is not installed. You can install it from the Models page.",
-  "Ошибка модели": "Model error",
-  "Можно прикрепить не более четырёх файлов.":
-    "You can attach up to four files.",
-  "{name}: файл больше 25 МБ.": "{name}: file is larger than 25 MB.",
   "Введите имя модели.": "Enter a model name.",
   "Выгружено моделей: {n}": "Models unloaded: {n}",
   "Доступна версия {v}. Установка обновления пока требует отдельной проверки.":
@@ -285,11 +272,9 @@ const EN: Record<string, string> = {
   "Скачиваю модель Whisper": "Downloading the Whisper model",
   "Скачиваю модель распознавания речи…": "Downloading the speech model…",
   "Установить Ollama?": "Install Ollama?",
-  "Ollama — это программа, которая запускает нейросети на вашем компьютере; без неё чат не работает. Установщик будет скачан с официального сайта ollama.com и установлен автоматически. Это может занять несколько минут.":
-    "Ollama is the program that runs neural networks on your computer; the chat does not work without it. The installer will be downloaded from the official ollama.com site and installed automatically. This may take a few minutes.",
   "Сначала нужна Ollama": "Ollama is needed first",
-  "Чтобы скачивать модели, нужна Ollama, но она ещё не установлена. Установить Ollama сейчас?":
-    "Downloading models requires Ollama, which is not installed yet. Install Ollama now?",
+  "Чтобы скачивать модели, нужна Ollama, но она ещё не установлена.":
+    "Downloading models requires Ollama, which is not installed yet.",
   "Установить модель?": "Install the model?",
   "Будет скачана модель {name}{size}. Это может занять время и место на диске. Установить?":
     "The model {name}{size} will be downloaded. This may take a while and use disk space. Install it?",
@@ -318,9 +303,6 @@ const EN: Record<string, string> = {
   "Подготавливаю распознавание речи…": "Preparing speech recognition…",
   "Whisper установлен. Нажмите микрофон ещё раз.":
     "Whisper is installed. Press the microphone again.",
-  "Не удалось установить Whisper: {e}": "Could not install Whisper: {e}",
-  "Не удалось установить голос: {e}": "Could not install the voice: {e}",
-  "Ошибка установки: {e}": "Installation error: {e}",
   "Готовлю озвучивание…": "Preparing speech…",
 };
 Object.assign(EN, {
@@ -339,15 +321,12 @@ Object.assign(EN, {
   "Открыть изображение": "Open image",
 });
 Object.assign(EN, {
-  "Версия для разработчиков": "Developer version",
   "Для разработчиков": "Developer tools",
   "Тестирование чата": "Chat testing",
   "Тестовый ответ без модели": "Mock replies without a model",
   "Сообщения сохраняются в чатах, Ollama не вызывается. Подходит для проверки интерфейса и истории.":
     "Messages are saved in chats without calling Ollama. Useful for testing the interface and history.",
   "Задержка ответа": "Reply delay",
-  "Проверка отображения постепенной генерации.":
-    "Test the streaming reply display.",
   "Без задержки": "No delay",
   "Шаблон тестового ответа": "Mock reply template",
   "Оставьте пустым, чтобы получить эхо-ответ с текстом сообщения.":
@@ -356,8 +335,6 @@ Object.assign(EN, {
   "Проверяет, как чат показывает ошибку и возвращает поле ввода в рабочее состояние.":
     "Check how the chat displays an error and recovers the input.",
   "Имитировать отключённую Ollama": "Simulate Ollama offline",
-  "Проверяет индикатор и предложение установить Ollama. Нажатие «Установить» запускает настоящую установку. Тестовый чат продолжит работать.":
-    "Tests the connection indicator and install prompt. Clicking Install starts the real installer. Mock chat keeps working.",
   Диагностика: "Diagnostics",
   "Состояние приложения": "App status",
   "Скопировать версию, пути, статус Ollama, число чатов и сведения о каталоге моделей.":
@@ -367,7 +344,6 @@ Object.assign(EN, {
   "Вернуть параметры этой вкладки к исходным значениям.":
     "Restore this tab's default settings.",
   Сбросить: "Reset",
-  "Без Ollama": "Without Ollama",
   "Тестовый ответ без Ollama.": "Mock reply without Ollama.",
   "Тестовая ошибка генерации (режим разработчика).":
     "Simulated generation error (developer mode).",
@@ -386,8 +362,6 @@ Object.assign(EN, {
   "Своя…": "Custom…",
   "Задержка (мс)": "Delay (ms)",
   Готовые: "Presets",
-  "Проверка отображения постепенной генерации.":
-    "Check how the reply appears after a delay.",
   "Проверка уведомлений": "Notification testing",
   "Вызвать уведомление": "Show a notification",
   "Показывает стандартное всплывающее уведомление приложения.":
@@ -464,9 +438,25 @@ export function tr(ru: string, vars?: Record<string, unknown>) {
   return s;
 }
 Object.assign(EN, {
+  "Портативная версия Ollama, запущенная приложением.":
+    "The portable Ollama build started by the app.",
+  "Системная версия Ollama": "System Ollama build",
+  "Обновить вручную": "Update manually",
+  "Проверить обновление": "Check for updates",
+  "Проверять обновления Ollama": "Check for Ollama updates",
+  "Раз в сутки и когда модели нужна более новая версия. Перед скачиванием программа спросит.":
+    "Once a day and when a model needs a newer version. The app asks before downloading.",
+  "У вас актуальная версия Ollama.": "Your Ollama is up to date.",
+  "Ollama обновлена": "Ollama updated",
+  "Проверяю обновление Ollama…": "Checking for an Ollama update…",
+  "Скачиваю обновление Ollama…": "Downloading the Ollama update…",
+  "Жду завершения текущих задач…": "Waiting for current tasks to finish…",
+  "Устанавливаю обновление Ollama…": "Installing the Ollama update…",
+  "Обновление Ollama уже выполняется.": "An Ollama update is already running.",
+  "не установлена": "not installed",
   "Закрыть приложение?": "Close the app?",
-  "Текст черновика сохранён. Прикреплённые файлы и текущая генерация не сохраняются. Закрыть?":
-    "Your draft text is saved. Attached files and the current response will not be saved. Close?",
+  "Текст черновика сохранён. Прикреплённые файлы не сохраняются, а текущая генерация остановится. Закрыть?":
+    "Your draft text is saved. Attached files will not be saved, and the current response will stop. Close?",
   "Продолжить работу": "Keep working",
   "Показать ещё": "Show more",
   "Открыть всю историю": "Open full history",
@@ -474,7 +464,6 @@ Object.assign(EN, {
   "Дождитесь обработки вложений.":
     "Wait for the attachments to finish processing.",
   "Удаление модели": "model deletion",
-  "перемещение окна": "window movement",
   "Не удалось выполнить действие: {e}": "Couldn't complete the action: {e}",
   "Не удалось сохранить настройку: {e}": "Couldn't save the setting: {e}",
   "{done} из {total}": "{done} of {total}",
@@ -487,11 +476,10 @@ Object.assign(EN, {
 });
 Object.assign(EN, {
   "Проверка соединения": "Connection testing",
-  "Нет моделей — откройте «": "No models — open “",
 });
 Object.assign(EN, {
   "＋ Добавить модель": "＋ Add model",
-  "Настройки текущего чата": "Current chat settings",
+  "Обновить список моделей": "Refresh model list",
   "Громкость озвучивания": "Speech volume",
   "Показать подробности": "Show details",
   "Скрыть подробности": "Hide details",
@@ -509,9 +497,6 @@ Object.assign(EN, {
   "TXT, CSV, JSON и исходный код": "TXT, CSV, JSON, and source code",
   "Все файлы": "All files",
   "Любой формат файла": "Any file format",
-  "{name}: файл больше 10 МБ.": "{name}: file is larger than 10 MB.",
-  "Суммарный размер вложений не должен превышать 20 МБ.":
-    "Attachments must not exceed 20 MB in total.",
 });
 export function trb(s?: string | null) {
   if (!s) return "";
@@ -591,4 +576,42 @@ export function useLanguage(next?: string) {
 Object.assign(EN, {
   "Загрузка отменена": "Download cancelled",
   "Имитация установки остановлена": "Installation simulation stopped",
+});
+Object.assign(EN, {
+  "Файл истории был повреждён": "The history file was damaged",
+  "Загружено чатов: {n}.": "Chats loaded: {n}.",
+  "Не удалось прочитать чатов: {chats}, сообщений: {messages}.":
+    "Could not be read: {chats} chats, {messages} messages.",
+  "Исходный файл сохранён: {path}": "The original file was kept: {path}",
+  "Файл настроек был повреждён": "The settings file was damaged",
+  "Настройки сброшены на обычные.": "Settings were reset to their defaults.",
+  "Сделать его копию не удалось, поэтому новые настройки не сохраняются.":
+    "It could not be copied, so new settings are not being saved.",
+  "Файл истории не загружен": "The history file was not loaded",
+  "Файл истории повреждён или недоступен. Запись отключена, чтобы сохранить исходные данные.":
+    "The history file is damaged or unavailable. Saving is turned off to protect the original data.",
+  "Ответ неполный: связь с Ollama прервалась":
+    "Incomplete reply: the connection to Ollama broke",
+  "Если открыт чат, стиль и длина контекста меняются только в нём. Без открытого чата они сохраняются для всех новых чатов, а длина контекста — ещё и для Kernel Code.":
+    "While a chat is open, its style and context length change only in that chat. With no chat open they are saved for all new chats, and the context length also for Kernel Code.",
+  "Ollama — это программа, которая запускает нейросети на вашем компьютере; без неё чат не работает.":
+    "Ollama is the program that runs neural networks on your computer; the chat does not work without it.",
+  "Будет скачана официальная автономная версия, около 1,8 ГБ (только консольный сервер, без окна и значка в трее), и запущена скрыто. Это может занять несколько минут. Если на компьютере уже есть обычная Ollama, её значок возле часов будет закрыт, а ярлык автозапуска удалён.":
+    "The official standalone version, about 1.8 GB (a console server only, with no window or tray icon), will be downloaded and started hidden. This may take a few minutes. If this computer already has the regular Ollama, its tray icon will be closed and its startup shortcut removed.",
+  "Обновить Ollama?": "Update Ollama?",
+  "Обновить Ollama": "Update Ollama",
+  "Доступна версия Ollama {v}.": "Ollama {v} is available.",
+  "Доступна версия {latest}, установлена {version}. Размер загрузки: {size}. Установка начнётся, когда завершатся текущие задачи.":
+    "Version {latest} is available, {version} is installed. Download size: {size}. It will be installed when the current tasks finish.",
+  "Эта Ollama установлена отдельно, не через Kernel AI: она будет остановлена и обновлена официальным установщиком.":
+    "This Ollama was installed separately, not by Kernel AI: it will be stopped and updated by the official installer.",
+  "После обновления загрузка модели {name} начнётся снова.":
+    "After the update, the download of {name} will start again.",
+  "Проверьте обновление Ollama ещё раз.": "Check for the Ollama update again.",
+  "Файлы {name} на этом компьютере не прошли проверку: они изменились или установлены ещё до её появления. Поэтому {name} не запускается, его нужно установить заново.":
+    "The {name} files on this computer did not pass the check: they were changed or were installed before the check existed. So {name} is not started and has to be installed again.",
+  "Whisper не установлен или его файлы изменились. Нажмите на микрофон, чтобы установить его заново.":
+    "Whisper is not installed or its files were changed. Press the microphone to install it again.",
+  "Модели {old}, выбранной в этом чате, больше нет. Вместо неё — {model}.":
+    "{old}, the model of this chat, is no longer available. {model} is used instead.",
 });

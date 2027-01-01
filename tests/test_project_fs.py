@@ -6,7 +6,61 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.services.code.project_fs import ProjectFS, PathOutsideProject
+from backend import core
+from backend.services.code.project_fs import ProjectFS, PathOutsideProject, decode_text
+from backend.services.code.protocol import clean
+
+# Types, names, texts, expressions and samples next to a word like "password".
+ORDINARY_CODE = [
+    'password: string', 'password: string;', 'password: Uint8Array\n', 'token: uint256\n', 'token: Optional[str] = None',
+    'def login(user, password: str = None):', 'password=None', 'login(password=password, token=token)',
+    'password = password1', 'password=password1\n', 'token = request.headers["x"]', 'token = tokens[i1][i2]',
+    'const token = ++this.modelRevision;', 'secret = hashlib.sha256(value).hexdigest()', 'pwd = os.getcwd()',
+    'api_key = os.environ["API_KEY"]', 'password = getpass("Password: ")', 'PWD=/home/user1/project\n',
+    '"password": "Введите пароль"', 'password = "Password must be at least 8 characters"', '"password": "string"',
+    '{ token: "comment", foreground: "6A9955" }', '{ token: "string.sql2" }', 'password: "auth.password.label"',
+    'password: "#password"', "password: 'input[name=password]'", 'password: ${{ secrets.DB_PASSWORD }}',
+    'api_key="${API_KEY}"', 'api_key = "YOUR_API_KEY"', 'api_key="sk-..."', 'password = "********"',
+    'url = "/api?token=" + token + "&password=" + pw1 + "&a"', '--color-token: #6a9955ff;',
+    'class="sk-fading-circle sk-spinner-rotating-plane"', 'Basic functionality and bearer authentication',
+]
+KEYS = ["sk-" + "a" * 24, "sk-proj-" + "aB3-" * 12, "ghp_" + "a1" * 18, "github_pat_" + "a1" * 20, "AKIA" + "A1B2" * 4,
+        "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEabcd\n-----END RSA " + "PRIVATE KEY-----"]
+QUOTED_SECRETS = [
+    'api_key = "private_value"', 'password = "Xk29!fjQ81z"', "'password': 'hunter2'", 'password="12345678"',
+    'password = "Qwerty!zxc"', 'client_secret: "GOCSPX-a1B2c3D4e5F6"', 'apiKey = "correct-horse-battery-staple"',
+]
+OTHER_SECRETS = [
+    'TOKEN = "1234567890:AAEhBOweik6ad9r_QXMENQjcrGbqCr4K-bc"', 'token = "a1b2c3d4e5f6a7b8c9d0"',
+    'TOKEN=1234567890:AAEhBOweik6ad9r_QXMENQjcrGbqCr4K-bc', 'password=synthetic-secret', 'password=hunter2',
+    'password: hunter2\n', 'password: cGFzc3dvcmQxMjM=\n', 'password: str = "Xk29fjQ81z"', 'secret = Xk29fjQ81z',
+    '"Server=db;User Id=sa;Password=Xk29!fjQ81z;"', 'https://x.example/?token=9f8e7d6c5b4a3210&a=1',
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.abc', 'Authorization: Basic dXNlcjpwYXNz',
+]
+
+
+class TestSecrets(unittest.TestCase):
+    def test_ordinary_code_is_left_alone(self):
+        for text in ORDINARY_CODE:
+            with self.subTest(text=text):
+                self.assertEqual(clean(text), text)
+                self.assertEqual(decode_text(text.encode()), text)
+        self.assertEqual(clean("\n".join(ORDINARY_CODE)), "\n".join(ORDINARY_CODE))
+
+    def test_real_secrets_are_hidden(self):
+        for text in KEYS + QUOTED_SECRETS + OTHER_SECRETS:
+            with self.subTest(text=text):
+                hidden = clean(text)
+                self.assertNotEqual(hidden, text)
+                self.assertEqual(clean(hidden), hidden)
+        for text in KEYS + QUOTED_SECRETS:
+            with self.subTest(text=text), self.assertRaises(PermissionError):
+                decode_text(f"value = 1\n{text}\n".encode())
+            self.assertNotEqual(core.redact_secrets(text), text)  # the log of the program
+        # Only the value disappears, the code around it stays readable.
+        self.assertEqual(clean('login("me", password="Xk29!fjQ81z", retry=2)'), 'login("me", password="[СКРЫТО]", retry=2)')
+        # Text that this program has already masked is not a key any more.
+        self.assertEqual(decode_text(clean(KEYS[-1]).encode()), clean(KEYS[-1]))
 
 
 class TestProjectFS(unittest.TestCase):
@@ -46,6 +100,54 @@ class TestProjectFS(unittest.TestCase):
         (self.root / "README.md").write_text('api_key = "private_value"', encoding="utf-8")
         self.assertIsNone(self.fs.summary()["readme"])
         self.assertFalse(self.fs.search("private_value")["results"])
+
+    def test_private_paths_are_removed_from_tree_summary_reads_search_and_copy(self):
+        from backend.services.code.approvals import Run
+        from backend.services.code.launch import Plan
+        from backend.services.code.sandbox import _stage
+        import sys
+
+        secrets = self.root / "private"
+        secrets.mkdir()
+        (secrets / "data.txt").write_text("private marker")
+        self.root.joinpath(".kernelignore").write_text("# relative names\nPRIVATE/\nREADME.md\n", encoding="utf-8")
+        fs = ProjectFS(self.root)
+        self.assertIsNone(fs.summary()["readme"])
+        self.assertNotIn("README.md", fs.summary()["configs"])
+        self.assertFalse(fs.search("private marker")["results"])
+        self.assertEqual({row["path"] for row in fs.tree()}, {"src", "src/main.py"})
+        for path in ("README.md", "Private/data.txt", ".kernelignore"):
+            with self.assertRaises(PermissionError):
+                fs.read_for_viewer(path)
+        dest = self.root.parent / "copy"
+        dest.mkdir()
+        run = Run("p", "t", str(self.root), read_only=False, project_identity=fs.identity, policy_id=fs.policy_id)
+        plan = Plan.create(self.root, "fixture", (sys.executable,))
+        _stage(run, plan, dest)
+        self.assertEqual({p.relative_to(dest).as_posix() for p in dest.rglob("*")}, {"src", "src/main.py"})
+
+    def test_invalid_exclusions_stop_project_access(self):
+        for bad in (b"../elsewhere", b"private/*", b"!private", b"/path", b"\xff", b"x" * 65537):
+            (self.root / ".kernelignore").write_bytes(bad)
+            with self.subTest(value=bad[:10]), self.assertRaises(PermissionError):
+                ProjectFS(self.root)
+
+    def test_project_kept_in_a_folder_with_an_ordinary_name(self):
+        for name in ("build", "env", "dist", "target", "coverage"):
+            root = self.root.parent / name / "app"
+            (root / "build").mkdir(parents=True)
+            (root / "main.py").write_text("x = 1", encoding="utf-8")
+            (root / "build/output.js").write_text("x = 1", encoding="utf-8")
+            with self.subTest(name=name):
+                fs = ProjectFS(root)
+                self.assertEqual([row["path"] for row in fs.tree()], ["main.py"])
+                with self.assertRaises(PermissionError):
+                    fs.read_text("build/output.js")
+        for name in (".git", "node_modules", "venv", "site-packages", ".ssh", "secrets", "kernel_code"):
+            root = self.root.parent / name / "app"
+            root.mkdir(parents=True)
+            with self.subTest(name=name), self.assertRaises(PathOutsideProject):
+                ProjectFS(root)
 
     def test_search_summary_and_limits(self):
         hit, = self.fs.search("HI", "*.py")["results"]

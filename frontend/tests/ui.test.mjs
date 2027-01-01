@@ -68,6 +68,11 @@ for (const frost of ["on", "off"])
             tts: { voices: [] },
           }),
           get_models: async () => models,
+          get_ollama_info: async () => ({ ok: true, installed: true, managed: true, running: true, version: "0.40.24", autoupdate: true, last_checked: null }),
+          check_ollama_update: async () => ({ ok: true, update_available: false, version: "0.40.24", latest: "0.40.24" }),
+          clipboard_read_text: async () => ({ ok: true, text: "" }),
+          clipboard_write_text: async () => ({ ok: true }),
+          open_ollama_download_page: async () => ({ ok: true }),
           get_chats: async () => [],
           get_voice_status: async () => ({}),
           get_connection_status: async () => ({
@@ -246,18 +251,28 @@ for (const frost of ["on", "off"])
         toggle.click();
         assert.equal(d.querySelector(".kc-tasks [data-current=true] .kc-item").textContent, task.title);
         assert.deepEqual([...d.querySelectorAll(".kc-tools > button")].map(b=>b.id),
-          ["codeSummary","codeToggleTerminal","codeToggleRight"]);
-        assert.ok(d.querySelector(".topbar .top-actions #codeContextMeter"));
+          ["codeReadOnly","codeSummary","codeToggleTerminal","codeToggleRight"]);
+        const access = d.getElementById("codeReadOnly");
+        assert.equal(access.getAttribute("aria-pressed"), "true");
+        access.click();
+        await wait();
+        assert.equal(d.activeElement, d.querySelector(".modal-actions button"));
+        d.activeElement.click();
+        await wait();
+        assert.equal(access.getAttribute("aria-pressed"), "true");
+        assert.equal(d.querySelector(".topbar .top-actions #codeContextMeter"), null);
         assert.equal(d.querySelector(".kc-tools #codeContextMeter"), null);
         assert.ok(d.querySelector(".kc-main .composer .send-button"));
         d.getElementById("codeModelTrigger").click();
         await wait();
-        d.getElementById("codeThinking").dispatchEvent(
+        const thinking = d.getElementById("codeThinking");
+        assert.equal(thinking.getAttribute("aria-valuetext"), "Средний");
+        thinking.dispatchEvent(
           new w.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
         );
-        assert.equal(d.querySelectorAll(".float-menu[role=listbox] [role=option]").length, 4);
-        assert.equal(d.querySelector(".float-menu [role=option].selected").textContent, "Средний");
-        d.querySelector(".float-menu [role=option].selected").click();
+        await wait();
+        assert.equal(d.getElementById("codeThinking").getAttribute("aria-valuetext"), "Высокий");
+        assert.equal(d.querySelectorAll(".float-menu[role=listbox]").length, 0);
         d.getElementById("codeModelTrigger").click();
         await wait();
         assert.equal(d.getElementById("codeOptions"), null);
@@ -334,6 +349,9 @@ for (const frost of ["on", "off"])
         d.getElementById("codeSend").click();
         await wait();
         assert.ok(d.getElementById("codeStop"));
+        emit("code_context", {...run, model, used: 250, context_limit: 1000, exact: true});
+        await wait();
+        assert.ok(d.querySelector(".topbar .top-actions #codeContextMeter"));
         d.getElementById("codeContextMeter").click();
         await wait();
         for (const used of [250, 750, 900]) {
@@ -689,6 +707,11 @@ test("startup keeps the workspace mode but opens a fresh Code chat", async (t) =
         tts: { voices: [] },
       }),
       get_models: async () => [{ id: "test", name: "Test", installed: true }],
+      get_ollama_info: async () => ({ ok: true, installed: true, managed: true, running: true, version: "0.40.24", autoupdate: true, last_checked: null }),
+      check_ollama_update: async () => ({ ok: true, update_available: false, version: "0.40.24", latest: "0.40.24" }),
+      clipboard_read_text: async () => ({ ok: true, text: "" }),
+      clipboard_write_text: async () => ({ ok: true }),
+      open_ollama_download_page: async () => ({ ok: true }),
       get_chats: async () => [],
       get_voice_status: async () => ({}),
       get_connection_status: async () => ({ installed: true, running: true }),
@@ -767,6 +790,11 @@ test("first launch without Ollama immediately offers to install it", async (t) =
         tts: { voices: [] },
       }),
       get_models: async () => [{ id: "test", name: "Test", installed: true }],
+      get_ollama_info: async () => ({ ok: true, installed: true, managed: true, running: true, version: "0.40.24", autoupdate: true, last_checked: null }),
+      check_ollama_update: async () => ({ ok: true, update_available: false, version: "0.40.24", latest: "0.40.24" }),
+      clipboard_read_text: async () => ({ ok: true, text: "" }),
+      clipboard_write_text: async () => ({ ok: true }),
+      open_ollama_download_page: async () => ({ ok: true }),
       get_chats: async () => [],
       get_voice_status: async () => ({}),
       get_connection_status: async () => ({ installed: false, running: false }),
@@ -790,8 +818,9 @@ test("first launch without Ollama immediately offers to install it", async (t) =
   assert.equal(d.querySelector(".modal"), null);
   assert.equal(installCalls, 0);
 
-  // Reply style hides in Settings (default Баланс); the model popover keeps
-  // only the thinking level, and "＋ Добавить модель" sits under the model list.
+  // Reply style hides in Settings (default Баланс); the model popover is the
+  // Kernel Code one: model, "＋ Добавить модель" and "Обновить список моделей"
+  // as plain items, then the thinking level slider.
   assert.ok(d.querySelector('#settings-model .seg[data-for="settingCreativity"]'));
   assert.equal(d.getElementById("settingCreativity").value, "Сбалансированно");
   assert.match(d.getElementById("modelTrigger").textContent, /Средний/);
@@ -799,18 +828,19 @@ test("first launch without Ollama immediately offers to install it", async (t) =
   await wait();
   const panel = d.getElementById("chatOptions");
   assert.equal(panel.hidden, false);
-  assert.equal(panel.querySelector("#addChatModel"), null);
+  const addChatModel = panel.querySelector("#addChatModel");
+  assert.equal(addChatModel.textContent.trim(), "＋ Добавить модель");
+  assert.match(panel.querySelector("#chatModelRefresh").textContent, /Обновить список моделей/);
   assert.equal(panel.querySelector(".seg"), null);
   assert.ok(panel.querySelector("#settingThinking"));
+  assert.ok(panel.querySelector("#chatThinking"));
   panel.querySelector(".cs-btn").click();
   await wait();
   const list = d.querySelector('.float-menu[role=listbox]');
   assert.ok(list);
   const items = [...list.querySelectorAll("button")];
-  assert.equal(items.length, 2);
-  assert.equal(items.at(-1).textContent.trim(), "＋ Добавить модель");
-  assert.ok(items.at(-1).classList.contains("choice-add-model"));
-  items.at(-1).click();
+  assert.equal(items.length, 1);
+  addChatModel.click();
   await wait();
   assert.equal(d.querySelector(".view.active")?.id, "view-models");
   assert.equal(d.querySelector('.float-menu[role=listbox]'), null);

@@ -41,10 +41,12 @@ def main():
     if not plan:
         print(f"В папке {DOWNLOADS} нет свежих файлов (за последние {MAX_AGE_HOURS} ч).")
         return
-    print("Нашёл в «Загрузках»:")
+    print("Нашёл в «Загрузках» файлы, которые заменят исходники программы:")
     for name, src in plan:
-        print(f"  {name:12} <- {src.name}")
-    if input("\nПрименить? Enter — да, n — отмена: ").strip().lower() in {"n", "no", "н", "нет"}:
+        changed = time.strftime("%d.%m.%Y %H:%M", time.localtime(src.stat().st_mtime))
+        print(f"\n  {src}\n    изменён {changed}, заменит {TARGETS[name]}")
+    print("\nСоглашайтесь, только если сами скачали эти файлы и знаете, кто их сделал.")
+    if input("Заменить? Напишите «да» и нажмите Enter. Просто Enter — отмена: ").strip().lower() not in {"да", "yes"}:
         print("Отменено.")
         return
 

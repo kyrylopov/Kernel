@@ -7,7 +7,7 @@ import time
 from backend import core
 
 from .project_fs import ProjectFS
-from .protocol import InvalidStream, Protocol, STEP_LIMIT, clean, short
+from .protocol import InvalidStream, MAX_MISTAKES, ModelMistake, Protocol, STEP_LIMIT, clean, short
 from .tools import ToolRunner
 
 
@@ -35,7 +35,8 @@ class AgentEngine:
         try:
             run.check()
             entry = self.host._code_store.append_message(
-                task, "user", text, files=files, images=images, image_names=image_names)
+                task, "user", text, files=files, images=images, image_names=image_names,
+                context_scope=run.context_scope)
             self.host._code_emit("code_task_changed", {**run.owner(), "message_id": entry["id"],
                                                        "task": self.host._code_brief(task)})
         finally:
@@ -45,6 +46,7 @@ class AgentEngine:
         host = self.host
         reason, error = "completed", None
         model_seconds = tool_seconds = 0.0
+        model = None
 
         def emit(event, **details):
             host._code_emit(event, {**run.owner(), **details})
@@ -57,13 +59,14 @@ class AgentEngine:
         try:
             run.check()
             fs = ProjectFS(run.root)
+            run.check_project(fs)
             if run.developer.get("mock_mode"):
                 emit("code_agent_status", stage="Тестовый режим")
                 run.stop.wait(run.developer.get("mock_delay_ms", 100) / 1000)
                 run.check()
                 if run.developer.get("mock_failure"):
                     raise RuntimeError("Имитированная ошибка агента.")
-                summary = fs.summary()
+                summary = fs.summary(include_readme=False)
                 sample = run.developer.get("mock_response") or (
                     f"В выбранном проекте {summary['files']} доступных файлов. "
                     "Для выполнения задачи с моделью отключите тестовый режим.")
@@ -75,15 +78,23 @@ class AgentEngine:
                 model = Protocol(run, fs, task, entry)
                 runner = ToolRunner(host, run, fs)
                 last_error = None
+                mistakes = 0
                 for _ in range(STEP_LIMIT[model.level]):
                     host._code_live(run)
                     emit("code_agent_status", stage="Думаю")
                     started = time.monotonic()
                     try:
                         text, calls, context = model.ask()
+                    except ModelMistake as exc:
+                        mistakes += 1
+                        if mistakes == MAX_MISTAKES:
+                            raise
+                        model.reject(exc)
+                        continue
                     finally:
                         elapsed = round(time.monotonic() - started, 3)
                         model_seconds += elapsed
+                    mistakes = 0
                     run.check()
                     emit("code_context", **context)
                     if not calls:
@@ -122,13 +133,22 @@ class AgentEngine:
             active = max(0, round(elapsed - approval, 3))
             timings = {"model": round(model_seconds, 3), "tools": max(0, round(tool_seconds - approval, 3)),
                        "approval": approval, "other": max(0, round(elapsed - tool_seconds - model_seconds, 3))}
+            eval_tokens = int(getattr(model, "eval_tokens", 0) or 0)
+            eval_seconds = float(getattr(model, "eval_seconds", 0.0) or 0.0)
+            speed = round(eval_tokens / eval_seconds, 3) if eval_tokens > 0 and eval_seconds > 0 else None
+            extra = {**timings, "total": elapsed}
+            if speed:
+                extra["speed"] = speed
+                extra["tokens"] = eval_tokens
             try:
-                status = error or ("Работа остановлена." if reason == "stopped" else "Работа завершена.")
-                host._code_message(run, "status", status, duration=active, extra={**timings, "total": elapsed})
+                status = error or ("Остановлено." if reason == "stopped" else "")
+                host._code_message(run, "status", status, duration=active, extra=extra)
             except Exception:
                 reason, error = "save_failed", "Не удалось сохранить результат работы агента."
             host._code_release(run)
             if error:
                 emit("code_agent_error", error=error, reason=reason)
             emit("code_agent_done", ok=reason == "completed", reason=reason, error=error,
-                 stopped=reason == "stopped", elapsed=elapsed, active=active, approval=approval, timings=timings)
+                 stopped=reason == "stopped", elapsed=elapsed, active=active, approval=approval, timings=timings,
+                 speed=speed, eval_count=eval_tokens or None,
+                 eval_seconds=round(eval_seconds, 3) if eval_seconds > 0 else None)

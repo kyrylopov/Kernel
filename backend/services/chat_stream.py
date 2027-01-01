@@ -1,4 +1,5 @@
 """Streaming, request budgeting and compatibility with local Ollama models."""
+import io
 import json
 import re
 import time
@@ -78,25 +79,54 @@ def _ollama_http_error(exc, body_text=None):
     return RuntimeError(message)
 
 
+class AnswerInterrupted(RuntimeError):
+    """The stream broke after a part of the answer had already arrived."""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
 class ThinkFilter:
-    """Stateful streaming filter for  thinking blocks embedded in content.
+    """Stateful streaming filter for <think> blocks embedded in content.
 
     The filter keeps its state between chunks, so tags split across chunks are
-    handled correctly. Normal text is never lost. Fenced code blocks and inline
-    code are treated as literal text, so a model discussing " thinking" in a
-    code example does not lose its answer. This is a heuristic: a plain-text
-    mention outside code formatting is indistinguishable from a real tag.
+    handled correctly. Fenced code blocks and inline code are literal text.
+    A model may also just mention the tag, and the rest of its answer must stay:
+    - a tag that is never closed is plain text, like everything after it;
+    - inside an answer, a tag followed by a space or punctuation is plain text.
+    splitThinkingContent in frontend/src/thinking.ts applies the same rules;
+    tests/think_cases.json checks both.
     """
     _OPEN_TAGS = ("<think>", "<thinking>")
     _CLOSE_TAGS = ("</think>", "</thinking>")
 
-    def __init__(self, keep_thinking=False):
-        self.keep_thinking = bool(keep_thinking)
+    def __init__(self):
         self._pending = ""
-        self._in_thinking = False
+        self._tag = None    # the open tag of the current block and the text after it
+        self._block = []
+        self._started = False    # some visible text was returned
         self._fence = False
         self._inline_code = False
         self.saw_thinking = False
+        self.mistaken_thinking = ""    # returned as thinking, but the first tag was never closed
+        self._captured_thinking = []
+
+    def feed_split(self, chunk):
+        """Return (visible_text, thinking_text) for a streamed chunk."""
+        self._captured_thinking = []
+        visible = self.feed(chunk)
+        thinking = "".join(self._captured_thinking)
+        self._captured_thinking = []
+        return visible, thinking
+
+    def flush_split(self, complete=True):
+        """Flush buffered text and return (visible_text, thinking_text)."""
+        self._captured_thinking = []
+        visible = self.flush(complete)
+        thinking = "".join(self._captured_thinking)
+        self._captured_thinking = []
+        return visible, thinking
 
     @staticmethod
     def _match(text, tags):
@@ -115,28 +145,27 @@ class ThinkFilter:
         self._pending += str(chunk or "")
         out = []
         while self._pending:
-            if self._in_thinking:
-                if self._step_thinking(out):
+            if self._tag is not None:
+                if self._step_thinking():
                     break
             else:
                 if self._step_normal(out):
                     break
+                self._started = self._started or bool(out and out[-1].strip())
         return "".join(out)
 
-    def flush(self):
-        out = []
-        if self._in_thinking:
-            if self.keep_thinking:
-                if self._pending:
-                    out.append(self._pending)
-                out.append("</think>")
-            self._pending = ""
-            self._in_thinking = False
-            return "".join(out)
-        if self._pending:
-            out.append(self._pending)
-            self._pending = ""
-        return "".join(out)
+    def flush(self, complete=True):
+        """Return the held text. An answer that was cut inside its first block has only thinking."""
+        text, self._pending = self._pending, ""
+        if self._tag is None:
+            return text
+        tag, self._tag = self._tag, None
+        if not self._started:
+            if not complete:
+                self._captured_thinking.append(text)
+                return ""
+            self.mistaken_thinking = "".join(self._block)
+        return tag + "".join(self._block) + text
 
     def _step_normal(self, out):
         text = self._pending
@@ -153,15 +182,18 @@ class ThinkFilter:
         if text.startswith("<"):
             tag = self._match(text, self._OPEN_TAGS)
             if tag is not None:
-                if self._fence or self._inline_code:
+                after = text[len(tag):len(tag) + 1]
+                literal = self._fence or self._inline_code
+                if self._started and not literal:
+                    if not after:
+                        return True
+                    literal = not (after.isalnum() or after in "\r\n")
+                if literal:
                     out.append(text[:len(tag)])
-                    self._pending = text[len(tag):]
-                    return False
+                else:
+                    self._tag, self._block = text[:len(tag)], []
+                    self.saw_thinking = True
                 self._pending = text[len(tag):]
-                self._in_thinking = True
-                self.saw_thinking = True
-                if self.keep_thinking:
-                    out.append(self._OPEN_TAGS[0])
                 return False
             if self._could_be(text, self._OPEN_TAGS):
                 return True
@@ -184,31 +216,26 @@ class ThinkFilter:
         self._pending = text[run:]
         return False
 
-    def _step_thinking(self, out):
+    def _step_thinking(self):
         text = self._pending
         index = text.find("<")
-        if index == -1:
-            if self.keep_thinking:
-                out.append(text)
-            self._pending = ""
-            return False
-        if index:
-            if self.keep_thinking:
-                out.append(text[:index])
-            self._pending = text[index:]
-            return False
-        tag = self._match(text, self._CLOSE_TAGS)
-        if tag is not None:
-            self._pending = text[len(tag):]
-            self._in_thinking = False
-            if self.keep_thinking:
-                out.append("</think>")
-            return False
-        if self._could_be(text, self._CLOSE_TAGS):
-            return True
-        if self.keep_thinking:
-            out.append("<")
-        self._pending = text[1:]
+        if index == 0:
+            tag = self._match(text, self._CLOSE_TAGS)
+            if tag is not None:
+                if self._started:
+                    self._captured_thinking.extend(self._block)
+                self._pending = text[len(tag):]
+                self._tag = None
+                return False
+            if self._could_be(text, self._CLOSE_TAGS):
+                return True
+            index = 1
+        elif index == -1:
+            index = len(text)
+        self._block.append(text[:index])
+        if not self._started:    # inside an answer the block is held until it is closed
+            self._captured_thinking.append(text[:index])
+        self._pending = text[index:]
         return False
 
 
@@ -218,7 +245,7 @@ class ChatStream:
         """Remove model 'thinking' blocks from a complete text (non-streaming helper)."""
         if not text:
             return text
-        think_filter = ThinkFilter(keep_thinking=False)
+        think_filter = ThinkFilter()
         return think_filter.feed(text) + think_filter.flush()
 
     @staticmethod
@@ -279,6 +306,10 @@ class ChatStream:
         num_predict = max(256, min(65536, num_predict))
         selected_context = settings.get("num_ctx_label", "Авто (по умолчанию)")
         context_mode = core.normalize_context_mode(settings.get("context_mode"), selected_context)
+        costs = [core.estimate_tokens_text(message.get("content") or "")
+                 + 800 * len(message.get("images") or [])
+                 for message in messages]
+        prompt_tokens = sum(costs)
         if context_mode == "manual":
             context_limit = core.CTX_OPTIONS.get(selected_context, 0) or 32768
             context_limit = min(context_limit, core.CONTEXT_MAX)
@@ -287,22 +318,17 @@ class ChatStream:
             if not advertised:
                 raise RuntimeError(
                     "Не удалось определить максимум контекста модели. "
-                    "Выберите «Авто» или «Вручную» в настройках.")
+                    "Выберите «Авто» или число в настройке «Длина контекста».")
             context_limit = min(advertised, core.CONTEXT_MAX)
         else:
-            prompt_tokens = sum(
-                core.estimate_tokens_text(message.get("content") or "")
-                + 800 * len(message.get("images") or [])
-                for message in messages
-            )
             context_limit, required = core.auto_context_limit(prompt_tokens, num_predict)
             if required > context_limit:
                 raise RuntimeError(
                     "Сообщение слишком большое для автоматического лимита 1 048 576 токенов. "
                     "Разделите файл или выберите меньше текста."
                 )
-        # Reserve space for the actual user turn even on a small manual context.
-        num_predict = min(num_predict, max(256, context_limit - 2048))
+        # The instructions and the actual user turn must fit even in a small manual context.
+        num_predict = core.answer_token_limit(context_limit, num_predict, prompt_tokens, costs[0] + costs[-1])
         stats = {}
         messages = self._trim_context_history(
             messages, context_limit, reserve=num_predict + 1024, stats=stats)
@@ -339,18 +365,37 @@ class ChatStream:
             })
         return body
 
-    def _open_chat_stream(self, body):
-        """Open the streaming request, degrading an unsupported think value."""
+    def _open_chat_stream(self, body, task_id=None, stop_event=None):
+        """Open the streaming request, degrading an unsupported think value.
+
+        The socket is registered in _task_responses as soon as it connects,
+        so stopping works while Ollama is still reading the prompt.
+        """
         while True:
             try:
-                return core.ollama_request(
-                    "/api/chat", data=json.dumps(body).encode("utf-8"), timeout=3600)
+                return core.open_ollama_stream(
+                    "/api/chat", json.dumps(body).encode("utf-8"),
+                    should_stop=stop_event.is_set if stop_event is not None else None,
+                    register=(lambda sock: self._task_responses.__setitem__(task_id, sock))
+                    if task_id else None)
+            except InterruptedError:
+                if stop_event is None or not stop_event.is_set():
+                    raise
+                # Stopped while Ollama was still reading the prompt: hand back
+                # an empty stream so the caller finishes as a clean stop.
+                return io.BytesIO(b"")
             except urllib.error.HTTPError as exc:
                 text = _read_http_error_body(exc)
                 if exc.code == 400 and "think" in text.lower() and "think" in body:
                     if isinstance(body.get("think"), str):
                         # Older Ollama knows only the boolean form.
                         body["think"] = body["think"] != "low"
+                    elif body.get("think") is True:
+                        # The model rejects thinking altogether; explicit
+                        # False is accepted and stops templates that reason
+                        # by default (dropping the key would keep their
+                        # built-in maximum effort and burn the limit).
+                        body["think"] = False
                     else:
                         body.pop("think", None)
                     continue
@@ -390,23 +435,71 @@ class ChatStream:
 
     def _stream_chat_once(self, body, task_id, stop_event, show_thinking):
         """Read one Ollama stream, keeping visible content separate from thinking."""
-        answer = ""
         visible_answer = ""
+        thinking_text = ""
         thinking_seen = False
+        thinking_started_at = None
+        thinking_ended_at = None
         done_received = False
         done_reason = None
         eval_count = None
         prompt_eval_count = None
         eval_duration = None
         char_limit_hit = False
-        thinking_open = False
+        failure = None
         think_sent = body.get("think")
-        think_filter = ThinkFilter(keep_thinking=show_thinking)
-        visible_filter = ThinkFilter(keep_thinking=False)
-        with self._open_chat_stream(body) as response:
+        splitter = ThinkFilter()
+
+        def record_thinking(piece):
+            nonlocal thinking_seen, thinking_text, thinking_started_at
+            if not piece:
+                return
+            thinking_seen = True
+            if thinking_started_at is None:
+                thinking_started_at = time.monotonic()
+            if show_thinking:
+                remaining = self.MAX_GENERATED_CHARS - len(thinking_text)
+                if remaining > 0:
+                    emit_piece = piece[:remaining]
+                    thinking_text += emit_piece
+                    self._emit("chat_chunk", {
+                        "task_id": task_id,
+                        "text": "",
+                        "thinking": emit_piece,
+                    })
+            else:
+                now = time.time()
+                last = getattr(self, "_last_think_emit", 0)
+                if now - last >= 0.8:
+                    self._last_think_emit = now
+                    self._emit("chat_stage", {"task_id": task_id, "stage": "Думаю"})
+
+        def record_visible(piece):
+            nonlocal visible_answer, thinking_ended_at, char_limit_hit
+            if not piece:
+                return False
+            if not visible_answer and thinking_seen:
+                piece = piece.lstrip()
+                if not piece:
+                    return False
+            if thinking_started_at is not None and thinking_ended_at is None:
+                thinking_ended_at = time.monotonic()
+            remaining = self.MAX_GENERATED_CHARS - len(visible_answer)
+            if remaining <= 0:
+                char_limit_hit = True
+                return True
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+                char_limit_hit = True
+                visible_answer += piece
+                self._emit("chat_chunk", {"task_id": task_id, "text": piece})
+                return True
+            visible_answer += piece
+            self._emit("chat_chunk", {"task_id": task_id, "text": piece})
+            return False
+
+        with self._open_chat_stream(body, task_id, stop_event) as response:
             think_sent = body.get("think")
-            with self._lock:
-                self._task_responses[task_id] = response
             try:
                 while True:
                     if stop_event.is_set():
@@ -420,100 +513,79 @@ class ChatStream:
                         break
                     if not line.strip():
                         continue
-                    data = json.loads(line)
+                    try:
+                        data = json.loads(line)
+                    except Exception as exc:
+                        # One malformed line must not crash the generation
+                        # and lose the answer streamed so far.
+                        core.log_error("некорректная строка потока Ollama", exc)
+                        continue
+                    if not isinstance(data, dict):
+                        continue
                     if data.get("error"):
                         raise RuntimeError(data["error"])
                     message = data.get("message") or {}
                     think_chunk = message.get("thinking") or ""
                     if think_chunk:
-                        thinking_seen = True
-                        if show_thinking:
-                            emit_text = ("" if thinking_open else "<think>") + think_chunk
-                            thinking_open = True
-                            remaining = self.MAX_GENERATED_CHARS - len(answer)
-                            if remaining > 0:
-                                if len(emit_text) > remaining:
-                                    emit_text = emit_text[:remaining]
-                                    char_limit_hit = True
-                                answer += emit_text
-                                self._emit("chat_chunk", {"task_id": task_id, "text": emit_text})
-                            else:
-                                char_limit_hit = True
-                        else:
-                            now = time.time()
-                            last = getattr(self, "_last_think_emit", 0)
-                            if now - last >= 0.8:
-                                self._last_think_emit = now
-                                self._emit("chat_stage", {"task_id": task_id, "stage": "Думаю"})
+                        record_thinking(think_chunk)
                     chunk = message.get("content") or ""
                     if chunk:
-                        if thinking_open:
-                            close_tag = "</think>\n\n"
-                            answer += close_tag
-                            self._emit("chat_chunk", {"task_id": task_id, "text": close_tag})
-                            thinking_open = False
-                        visible_chunk = visible_filter.feed(chunk)
-                        if visible_chunk:
-                            visible_answer += visible_chunk
-                        chunk = think_filter.feed(chunk)
-                        if chunk:
-                            remaining = self.MAX_GENERATED_CHARS - len(answer)
-                            if remaining <= 0:
-                                char_limit_hit = True
-                                break
-                            if len(chunk) > remaining:
-                                chunk = chunk[:remaining]
-                                char_limit_hit = True
-                                answer += chunk
-                                self._emit("chat_chunk", {"task_id": task_id, "text": chunk})
-                                break
-                            answer += chunk
-                            self._emit("chat_chunk", {"task_id": task_id, "text": chunk})
+                        visible_chunk, tag_thinking = splitter.feed_split(chunk)
+                        if tag_thinking:
+                            record_thinking(tag_thinking)
+                        if visible_chunk and record_visible(visible_chunk):
+                            break
                     if data.get("done") is True:
-                        if thinking_open:
-                            close_tag = "</think>"
-                            answer += close_tag
-                            self._emit("chat_chunk", {"task_id": task_id, "text": close_tag})
-                            thinking_open = False
                         done_received = True
                         done_reason = data.get("done_reason")
                         eval_count = data.get("eval_count")
                         prompt_eval_count = data.get("prompt_eval_count")
                         eval_duration = data.get("eval_duration")
                         break
-            except Exception:
+            except Exception as exc:
                 if not stop_event.is_set():
-                    raise
+                    failure = exc
             finally:
                 with self._lock:
                     self._task_responses.pop(task_id, None)
-        if not done_received and not char_limit_hit and not stop_event.is_set():
-            raise RuntimeError("Поток Ollama завершился до получения признака done. Ответ не сохранён как завершённый.")
+        if failure is None and not done_received and not char_limit_hit and not stop_event.is_set():
+            failure = RuntimeError(
+                "Поток Ollama завершился до получения признака done. Ответ не сохранён как завершённый.")
 
-        tail = think_filter.flush()
-        if tail:
-            remaining = self.MAX_GENERATED_CHARS - len(answer)
-            if remaining > 0:
-                if len(tail) > remaining:
-                    tail = tail[:remaining]
-                    char_limit_hit = True
-                answer += tail
-                self._emit("chat_chunk", {"task_id": task_id, "text": tail})
-            else:
-                char_limit_hit = True
-        visible_tail = visible_filter.flush()
+        truncated, _ = self._generation_status(
+            done_reason, eval_count, (body.get("options") or {}).get("num_predict"), char_limit_hit)
+        visible_tail, thinking_tail = splitter.flush_split(done_received and not truncated)
+        if thinking_tail:
+            record_thinking(thinking_tail)
+        if splitter.mistaken_thinking:
+            thinking_text = thinking_text.removesuffix(splitter.mistaken_thinking)
+            self._emit("chat_stage", {"task_id": task_id, "stage": "Думаю", "reset_answer": True})
         if visible_tail:
-            visible_answer += visible_tail
-        thinking_seen = thinking_seen or think_filter.saw_thinking
+            record_visible(visible_tail)
+        if thinking_started_at is not None and thinking_ended_at is None:
+            thinking_ended_at = time.monotonic()
+        thinking_elapsed = (
+            round(max(0.0, thinking_ended_at - thinking_started_at), 2)
+            if thinking_started_at is not None and show_thinking and thinking_text
+            else None
+        )
+        thinking_seen = thinking_seen or splitter.saw_thinking
         speed = eval_count / (eval_duration / 1e9) if eval_count and eval_duration else None
         reported = ((prompt_eval_count or 0) + (eval_count or 0)) if done_received else None
-        return {
-            "answer": answer, "visible_answer": visible_answer,
+        result = {
+            "answer": visible_answer, "visible_answer": visible_answer,
+            "thinking": thinking_text if show_thinking else "",
+            "thinking_elapsed": thinking_elapsed,
             "thinking_seen": thinking_seen, "done_reason": done_reason,
             "eval_count": eval_count, "prompt_eval_count": prompt_eval_count,
             "speed": speed, "reported": reported,
             "char_limit_hit": char_limit_hit, "think_sent": think_sent,
         }
+        if failure is not None:
+            if visible_answer.strip():
+                raise AnswerInterrupted(str(failure), result) from failure
+            raise failure
+        return result
 
     def _empty_answer_message(self, result, truncated, reason, retried):
         thinking = bool(result.get("thinking_seen"))
@@ -547,42 +619,101 @@ class ChatStream:
             pass
 
 
-    def _generate_chat(self, task_id, stop_event, model, history, settings, retry, meta):
+    def _generate_chat(self, task_id, stop_event, model, history, settings, retry, meta, replacing=False):
         messages = self._plain_history(history)
         for message in messages:
             if message["role"] == "assistant":
                 message["content"] = self._strip_think_tags(message["content"])
         style, custom = retry
         hint = core.REGEN_TEXT.get(style, custom)
-        if hint:
+        if hint and messages:
             messages[-1]["content"] += "\n\n" + hint
         extra = {"temperature": core.REGEN_TEMP[style]} if style in core.REGEN_TEMP else {}
         capabilities = core.model_capabilities(model)
-        think = None
-        if capabilities and "thinking" in capabilities:
-            think = core.think_value(settings.get("thinking_level"))
+        thinking_options = core.model_thinking_options(model)
+        think = core.resolve_think_value(
+            model, settings, options=thinking_options, capabilities=capabilities)
+        if think is None and core.model_template_supports_reasoning(model):
+            # Ollama declares no thinking values for this family, so no level
+            # can be sent -- but the template still reasons at its built-in
+            # maximum effort and eats the whole answer limit. Explicitly
+            # disabling thinking is the only controllable setting here.
+            think = False
         body = self._chat_body(model, messages, extra, think, meta, settings)
+        base_num_predict = meta["num_predict"]
         show_thinking = settings.get("show_thinking") is True
         attempt = 0
+        continues = 0
+        continued_answer = ""
         while True:
             if stop_event.is_set():
                 return "", None, None
-            result = self._stream_chat_once(body, task_id, stop_event, show_thinking)
+            try:
+                result = self._stream_chat_once(body, task_id, stop_event, show_thinking)
+            except AnswerInterrupted as exc:
+                if replacing:
+                    raise  # a broken retry/edit must not replace the previous branch
+                core.log_error("ответ модели прервался", exc)
+                result, truncated, reason = exc.result, True, "interrupted"
+                break
             truncated, reason = self._generation_status(
                 result["done_reason"], result["eval_count"], meta["num_predict"], result["char_limit_hit"])
+            if (result["visible_answer"].strip() and not stop_event.is_set() and truncated
+                    and reason in ("num_predict", "num_predict_evidence") and continues < 3):
+                # The answer hit the token limit mid-text: continue it from
+                # the cutoff instead of handing back a truncated reply.
+                # Continuation runs without new reasoning and with a doubled
+                # limit (x2, x4, x8), so it does not burn the budget again.
+                continues += 1
+                continued_answer += result["answer"]
+                self._emit("chat_stage", {"task_id": task_id,
+                                          "stage": "Продолжаю ответ…"})
+                bigger = min(65536, base_num_predict * (2 ** continues))
+                body = self._chat_body(
+                    model,
+                    messages + [
+                        {"role": "assistant", "content": continued_answer},
+                        {"role": "user", "content": (
+                            "Продолжи ответ ровно с места, где он оборвался. "
+                            "Не повторяй уже написанное и не добавляй вступлений — "
+                            "просто продолжи текст с оборванной фразы.")},
+                    ],
+                    extra, False, meta, {**settings, "num_predict": bigger})
+                continue
             if result["visible_answer"].strip() or stop_event.is_set():
                 break
-            if (not attempt and result["thinking_seen"] and truncated
+            if (attempt < 2 and result["thinking_seen"] and truncated
                     and reason in ("num_predict", "num_predict_evidence")):
-                cheaper = self._cheaper_think_value(result["think_sent"], core.model_thinking_options(model))
+                cheaper = (self._cheaper_think_value(result["think_sent"], thinking_options)
+                           if not attempt else _NO_RETRY)
                 if cheaper is not _NO_RETRY:
                     attempt += 1
                     self._emit("chat_stage", {"task_id": task_id, "reset_answer": True,
                                               "stage": "Повторяю с меньшим объёмом рассуждений…"})
                     body = {**body, "think": cheaper}
                     continue
+                # No cheaper declared level, or the cheaper attempt also burned
+                # the whole limit on reasoning (templates that reason by
+                # themselves ignore the level anyway): retry with thinking
+                # explicitly off and a multiplied answer limit -- x4, then
+                # x16 -- instead of failing with no visible answer.
+                attempt += 1
+                self._emit("chat_stage", {"task_id": task_id, "reset_answer": True,
+                                          "stage": "Повторяю с меньшим объёмом рассуждений…"})
+                bigger = min(65536, base_num_predict * (4 if attempt == 1 else 16))
+                body = self._chat_body(
+                    model, messages, extra, False, meta,
+                    {**settings, "num_predict": bigger})
+                continue
             self._log_empty_answer(model, result, reason, attempt, meta["num_predict"])
             raise RuntimeError(self._empty_answer_message(result, truncated, reason, attempt))
+        if continued_answer:
+            result = {**result, "answer": continued_answer + result["answer"],
+                      "visible_answer": continued_answer + result["visible_answer"]}
         meta.update(truncated=truncated, truncation_reason=reason, done_reason=result["done_reason"],
                     context_exact=result["eval_count"] is not None and result["prompt_eval_count"] is not None)
+        if show_thinking and result.get("thinking"):
+            meta["thinking"] = result["thinking"]
+            if result.get("thinking_elapsed") is not None:
+                meta["thinking_elapsed"] = result["thinking_elapsed"]
         return result["answer"], result["speed"], result["reported"]

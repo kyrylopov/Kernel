@@ -1,6 +1,7 @@
 import type { CodeBridge } from "./code/codeApi";
 import type { Model } from "./ModelGrid";
 import type { Message } from "./ChatMessage";
+import type { ModelThinkingInfo, ThinkingValue } from "./thinking";
 export type Chat = {
   id: string;
   title: string;
@@ -27,7 +28,8 @@ export type Settings = Partial<
   ChatOptions & {
     theme: string;
     model: string;
-    thinking_level: "low" | "medium" | "high" | "max";
+    thinking_level: "low" | "medium" | "high" | "xhigh" | "max";
+    thinking_by_model: Record<string, ThinkingValue>;
     context_mode: "auto" | "manual" | "max";
     last_workspace: "kernel_ai" | "kernel_code";
     system_prompt: string;
@@ -46,6 +48,7 @@ export type Settings = Partial<
     sidebar_collapsed: boolean;
     sidebar_labels: string[];
     check_updates: boolean;
+    ollama_autoupdate: boolean;
     mic_consent: boolean;
   }
 >;
@@ -71,6 +74,23 @@ export type Attachment = {
   data?: string;
   text?: string;
 };
+/* a damaged file found at startup: what was kept, what was lost, where the original is */
+export type LoadProblem = {
+  what: string;
+  copy: string | null;
+  loaded?: number;
+  chats?: number;
+  messages?: number;
+};
+/* a comparison with the latest Ollama release; size is in bytes, 0 when unknown */
+export type OllamaUpdate = {
+  version: string | null;
+  latest: string;
+  size: number;
+  managed: boolean;
+};
+/* Whisper: is its model downloaded, and do its files differ from the installed ones */
+export type VoiceStatus = { ready: boolean; model: boolean; changed: boolean };
 export type SendRequest = {
   generation_options: ChatOptions;
   picker_model: string;
@@ -127,19 +147,73 @@ export interface Bridge extends CodeBridge {
     appearance: unknown;
     model_catalog: { path: string; count: number; error: string | null };
     history_error: boolean;
+    load_problems?: LoadProblem[];
     ollama: { installed: boolean; running: boolean };
-    voice: { ready: boolean; quality: string; language: string };
+    voice: Partial<VoiceStatus> & {
+      ready: boolean;
+      quality: string;
+      language: string;
+      dictation_seconds: number;
+    };
     tts: { voices: string[]; voice: string };
     metrics: Record<string, string>;
     developer_build: boolean;
   }>;
   get_models(): Promise<Model[]>;
+  get_model_thinking(model: string): Promise<ModelThinkingInfo>;
   refresh_models(): Promise<{
     ok: boolean;
     error: string | null;
     models: Model[];
   }>;
-  get_voice_status(): Promise<{ ready: boolean }>;
+  search_online_models(
+    query: string,
+    category: string,
+    include_uncensored: boolean,
+    limit?: number,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    models: Array<{
+      repo_id: string;
+      name: string;
+      author: string;
+      downloads: number;
+      likes: number;
+      last_modified: string;
+      uncensored: boolean;
+      code: boolean;
+      vision: boolean;
+      thinking: boolean;
+      quants: Array<{
+        quant: string;
+        pull_id: string;
+        size_bytes: number;
+        size: string;
+        memory: string;
+        description: string;
+        recommended: boolean;
+        tier?: "compact" | "recommended" | "quality" | null;
+      }>;
+    }>;
+  }>;
+  get_online_model_quants(repo_id: string): Promise<{
+    ok: boolean;
+    error?: string;
+    repo_id?: string;
+    name?: string;
+    quants: Array<{
+      quant: string;
+      pull_id: string;
+      size_bytes: number;
+      size: string;
+      memory: string;
+      description: string;
+      recommended: boolean;
+      tier?: "compact" | "recommended" | "quality" | null;
+    }>;
+  }>;
+  get_voice_status(): Promise<VoiceStatus>;
   get_connection_status(): Promise<{ installed: boolean; running: boolean }>;
   get_chats(): Promise<Chat[]>;
   update_setting<K extends keyof Settings>(
@@ -170,11 +244,31 @@ export interface Bridge extends CodeBridge {
     text: string,
   ): Promise<
     | { ok: true; audio: string }
-    | { ok: false; need_install: "tts"; voice: string }
+    | { ok: false; need_install: "tts"; voice: string; changed: boolean }
     | { ok: false; need_install?: never; error: string }
   >;
   check_updates(): Promise<Result<{ update: { version: string } | null }>>;
   get_log(): Promise<{ ok: true; text: string }>;
+  open_ollama_download_page(): Promise<Result>;
+  get_ollama_info(): Promise<
+    Result<{
+      installed: boolean;
+      managed: boolean;
+      running: boolean;
+      version: string | null;
+      autoupdate: boolean;
+      last_checked: number | null;
+    }>
+  >;
+  check_ollama_update(): Promise<
+    Result<
+      | { busy: true }
+      | (OllamaUpdate & { busy?: never; update_available: boolean })
+    >
+  >;
+  update_ollama(version: string): Promise<Result>;
+  clipboard_read_text(): Promise<Result<{ text: string }>>;
+  clipboard_write_text(text: string): Promise<Result>;
   open_log_folder(): Promise<Result>;
   install_ollama(): Promise<Result>;
   close(): Promise<boolean>;
@@ -195,6 +289,8 @@ export interface ChatEvent {
   task_id: string;
   chat_id?: string;
   text?: string;
+  thinking?: string;
+  thinking_elapsed?: number | null;
   stage?: string;
   answer?: string;
   error?: string;
@@ -207,6 +303,7 @@ export interface ChatEvent {
   context_limit?: number;
   context_exact?: boolean;
   truncated?: boolean;
+  truncation_reason?: string | null;
   reset_answer?: boolean;
   history_trimmed?: boolean;
   branch_preserved?: boolean;
@@ -229,7 +326,8 @@ declare global {
     chat_stage: CustomEvent<ChatEvent & { stage: string }>;
     chat_error: CustomEvent<ChatEvent & { error: string }>;
     chat_done: CustomEvent<ChatEvent & { answer: string }>;
-    history_changed: CustomEvent<Chat[]>;
+    /* only the changed chat has its messages */
+    history_changed: CustomEvent<(Omit<Chat, "messages"> & Partial<Chat>)[]>;
     model_progress: CustomEvent<
       Progress & { id: string; progress: number | null }
     >;
@@ -252,7 +350,15 @@ declare global {
       done?: number;
       total?: number;
     }>;
-    setup_done: CustomEvent<Result>;
+    ollama_update_available: CustomEvent<OllamaUpdate & { model: string | null }>;
+    setup_done: CustomEvent<
+      Result<{
+        updated?: boolean;
+        installed?: boolean;
+        running?: boolean;
+        version?: string;
+      }>
+    >;
   }
 }
 export function readOptions(
@@ -273,7 +379,10 @@ export function readOptions(
       num_ctx_label === "16 384" ||
       num_ctx_label === "32 768" ||
       num_ctx_label === "65 536" ||
-      num_ctx_label === "131 072")
+      num_ctx_label === "131 072" ||
+      num_ctx_label === "262 144" ||
+      num_ctx_label === "524 288" ||
+      num_ctx_label === "1 048 576")
   )
     return { creativity, num_ctx_label };
   throw new Error("Некорректные настройки чата");

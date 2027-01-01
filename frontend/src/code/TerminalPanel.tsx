@@ -12,7 +12,8 @@ export function TerminalPanel({ s }: { s: CodeSession }) {
     if (log.current && follow.current)
       log.current.scrollTop = log.current.scrollHeight;
   });
-  const disabled = s.blocked || !s.project || s.project.missing || s.offline;
+  const disabled = s.blocked || !s.project || s.project.missing || s.offline || s.readOnly;
+  const commandLabel = t("Команда во временной копии проекта", "Command in a temporary project copy");
   return (
     <section ref={ref} className="kc-terminal" style={{ height }} id="codeTerminal">
       <Splitter
@@ -20,7 +21,7 @@ export function TerminalPanel({ s }: { s: CodeSession }) {
         label={t("Высота терминала", "Terminal height")}
       />
       <div className="kc-line">
-        <strong>PowerShell</strong>
+        <strong>PowerShell · AppContainer</strong>
         <small title={s.project?.path}>{s.project?.path}</small>
         <Tool
           icon="trash"
@@ -73,7 +74,9 @@ export function TerminalPanel({ s }: { s: CodeSession }) {
                     : "kc-neg"
                 }
               >
-                {c.done.read_error
+                {c.done.cleanup_error
+                  ? t("Не удалось подтвердить очистку AppContainer", "AppContainer cleanup could not be confirmed")
+                  : c.done.read_error
                   ? t(
                       "Не удалось получить полный результат",
                       "Command result incomplete",
@@ -99,13 +102,17 @@ export function TerminalPanel({ s }: { s: CodeSession }) {
         <input
           id="codeTerminalCommand"
           className="modal-input"
-          aria-label={t("Команда в папке проекта", "Command in project folder")}
+          aria-label={commandLabel}
           autoComplete="off"
           disabled={disabled}
           placeholder={
-            s.offline
-              ? t("Терминал отключён", "Terminal disabled")
-              : t("Команда в папке проекта", "Command in project folder")
+            !s.project
+              ? t("Откройте проект", "Open a project")
+              : s.readOnly
+                ? t("Только чтение. Включите правки для запуска команд.", "Read-only. Enable edits to run commands.")
+                : s.offline
+                  ? t("Терминал отключён", "Terminal disabled")
+                  : commandLabel
           }
           value={s.command}
           onChange={(e) => s.setCommand(e.target.value)}

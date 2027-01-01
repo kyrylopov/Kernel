@@ -77,13 +77,14 @@ class Workspaces(unittest.TestCase):
         api._code_origin_trusted = True
         project, task = self.project_task()
         self.assertEqual(api.code_read_file(project,"sample.txt")["text"], "only in code")
-        with patch.object(core,"ollama_request") as transport:
+        with patch.object(core,"ollama_request") as transport, patch.object(core,"open_ollama_stream") as stream_transport:
             chat = api.send_message({"content":"ordinary draft"})
             run = api.code_send(project, task, "code draft")
             self.assertTrue(chat["ok"] and run["ok"], (chat,run))
             self.wait_done()
             self.assertFalse(api.code_run_command(project, "Write-Output test")["ok"])
             transport.assert_not_called()
+            stream_transport.assert_not_called()
         self.assertFalse(api.code_stop(chat["task_id"])["stopped"])
         self.assertFalse(api.stop_generation(task)["ok"])
         self.assertEqual(dict(self.events)["code_agent_done"]["run_id"],run["run_id"])
@@ -107,6 +108,7 @@ class Workspaces(unittest.TestCase):
         self.assertEqual((self.folder / "sample.txt").read_text(),"only in code")
 
     def test_shared_local_transport_has_distinct_prompts_and_stores(self):
+        self.enterContext(patch("backend.services.code.local_model.require_local_model", return_value="test:latest"))
         api = self.api
         api.developer_settings.update(mock_mode=False,force_offline=False)
         project,task = self.project_task()
@@ -121,7 +123,7 @@ class Workspaces(unittest.TestCase):
             answer = "project result" if code else "chat result"
             frame = {"done":True,"message":{"content":answer},"eval_count":2,"prompt_eval_count":17}
             return io.BytesIO(json.dumps(frame).encode()+b"\n")
-        with patch.object(core,"ollama_request",side_effect=request), patch.object(core,"model_loaded",return_value=True), \
+        with patch.object(core,"open_ollama_stream",side_effect=request), patch.object(core,"model_loaded",return_value=True), \
              patch.object(core,"model_capabilities",return_value={"tools"}), patch.object(core,"is_running",return_value=True), \
              patch.object(core,"model_context_limit",return_value=32768), patch.object(core,"installed_models",return_value={"test:latest"}):
             self.assertTrue(api.send_message({"content":"ordinary","model":"test"})["ok"])
@@ -129,7 +131,8 @@ class Workspaces(unittest.TestCase):
             self.wait_done()
         chat_body, = [b for b in bodies if "tools" not in b]
         code_body, = [b for b in bodies if "tools" in b]
-        self.assertEqual(len(code_body["tools"]),14)
+        self.assertEqual({t["function"]["name"] for t in code_body["tools"]},
+                         {"list_files", "read_file", "search_code", "project_info", "list_processes"})
         self.assertNotIn("private chat instruction", str(code_body))
         self.assertNotIn("project question", str(chat_body))
         self.assertEqual(api.get_chats()[0]["messages"][-1]["content"], "chat result")

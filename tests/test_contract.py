@@ -46,13 +46,18 @@ class ContractTests(unittest.TestCase):
         call("get_connection_status")
         call("code_bootstrap")
         call("code_get_model")
-        call("code_get_settings")
         call("code_refresh_models")
-        call("code_model_status")
         self.assertNotIn("code_open_project", methods)
         self.assertNotIn("code_approve_all", methods)
         call("update_setting", "monitoring", False)
         call("update_developer_setting", "mock_delay_ms", 0)
+        api.developer_settings["force_offline"] = False
+        release = dict(url="https://example.invalid/", sha256="", tag="v1.0.1", size=1)
+        with patch.multiple(core, find_ollama=lambda: "ollama.exe", is_managed_ollama=lambda: False,
+                            installed_ollama_version=lambda: "1.0.0", resolve_ollama_setup_full=lambda: release):
+            events.append(("ollama_update_available", {**call("check_ollama_update"), "model": None}))
+        api.developer_settings["force_offline"] = True
+        call("update_ollama", "1.0.0")
         call("send_message", {"content": 1})
         result = call("send_message", {"content": "ping", "model": "test", "generation_options": options[0]})
         self.assertTrue(done.wait(5))

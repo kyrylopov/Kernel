@@ -23,6 +23,7 @@ export type CodeSidebarActions = {
   openTaskMenu: (
     anchor: HTMLElement,
     rename: () => void,
+    clearHistory: () => void,
     remove: () => void,
   ) => void;
 };
@@ -44,6 +45,7 @@ export function ProjectSidebar({
   const folderLabel = t("Открыть папку проекта", "Open project folder");
   const listLabel = t("Проекты и задачи", "Projects and tasks");
   const taskLabel = t("Новая задача", "New task");
+  const archivesLabel = t("Очистить архивы удалённых задач", "Clear deleted task archives");
   const closeLabel = t("Закрыть проект", "Close project");
 
   async function visitWorkspace(action: () => void) {
@@ -82,11 +84,12 @@ export function ProjectSidebar({
               task.title +
               " · " +
               t(
-                "Сообщения задачи будут удалены. Изменения, журнал и резервные копии останутся.",
-                "Task messages will be deleted. Project changes, the journal and backups will remain.",
+                "Сообщения и вложения будут удалены. Изменения в проекте останутся. Для удаления журнала и копий потребуется отдельное подтверждение.",
+                "Messages and attachments will be deleted. Project changes will remain. Deleting the journal and backups requires separate confirmation.",
               ),
             confirmText: t("Удалить", "Delete"),
             danger: true,
+            focusCancel: true,
           },
     );
     if (
@@ -98,6 +101,24 @@ export function ProjectSidebar({
     if (rename && typeof result === "string" && result.trim() !== task.title)
       await s.rename(task.id, result.trim());
     if (!rename && result === true) await s.remove(task.id);
+  }
+
+  async function clearHistory(task: TaskSummary) {
+    const confirmed = await uiConfirm({
+      title: t("Очистить историю задачи?", "Clear task history?"),
+      message:
+        task.title +
+        " · " +
+        t(
+          "Сообщения, вложения и черновик будут удалены, название задачи сбросится. Файлы проекта, журнал изменений и резервные копии останутся.",
+          "Messages, attachments and the draft will be deleted. The task title will reset. Project files, the change journal and backups will be kept.",
+        ),
+      confirmText: t("Очистить историю", "Clear history"),
+      danger: true,
+      focusCancel: true,
+    });
+    if (confirmed === true && isCodeWorkspace() && s.project?.id === projectId)
+      await s.clearHistory(task.id);
   }
 
   const rowClass = (current: boolean) =>
@@ -159,6 +180,19 @@ export function ProjectSidebar({
       </div>
       <div className="sidebar-chats-heading">
         <span>{t("Задачи", "Tasks")}</span>
+        <Button
+          id="codeClearArchives"
+          className="sb-toggle"
+          style={{ marginInlineStart: "auto", width: 26, height: 24 }}
+          data-tip={archivesLabel}
+          data-tip-always
+          aria-label={archivesLabel}
+          disabled={locked || !s.project || s.project.missing}
+          role={popup ? "menuitem" : undefined}
+          onClick={() => visitWorkspace(() => s.clearArchives())}
+        >
+          <Icon name="trash" />
+        </Button>
         <Button
           id="codeNewTask"
           className="sb-toggle"
@@ -229,11 +263,16 @@ export function ProjectSidebar({
                 openTaskMenu(
                   event.currentTarget,
                   () => editTask(task, true),
+                  () => clearHistory(task),
                   () => editTask(task, false),
                 )
               }
             >
-              •••
+              <svg className="ico dots-ico" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" />
+                <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
+                <circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" />
+              </svg>
             </Button>
           </div>
         ))}

@@ -100,6 +100,13 @@ function replaceControlRange(
 async function writeClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   try {
+    const bridge = window.pywebview?.api;
+    if (bridge && typeof bridge.clipboard_write_text === "function") {
+      const result = await bridge.clipboard_write_text(text);
+      if (result.ok) return true;
+    }
+  } catch (e) {}
+  try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch (e) {
@@ -121,6 +128,15 @@ async function writeClipboard(text: string): Promise<boolean> {
 }
 
 async function readClipboard(): Promise<string | null> {
+  /* WebView2 denies navigator.clipboard.readText() without a granted
+     clipboard-read permission, so ask the desktop bridge first. */
+  try {
+    const bridge = window.pywebview?.api;
+    if (bridge && typeof bridge.clipboard_read_text === "function") {
+      const result = await bridge.clipboard_read_text();
+      if (result.ok) return result.text;
+    }
+  } catch (e) {}
   try {
     return await navigator.clipboard.readText();
   } catch (e) {

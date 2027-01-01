@@ -11,11 +11,38 @@ import { tr } from "../i18n";
 import type { CodeSession } from "./codeStore";
 import type { Level } from "./codeApi";
 import { Icon } from "./controls";
+import { ThinkingSlider } from "../ThinkingSlider";
 import { modelId, modelKey, size, t } from "./helpers";
 import "./composer.css";
 
 export function CodeWelcome({ s }: { s: CodeSession }) {
-  const options = [
+  const options = s.readOnly ? [
+    [
+      t("Спланировать приложение", "Plan an app"),
+      t("Стек и этапы разработки", "Stack and milestones"),
+      t("Составь план разработки приложения ", "Plan an app for "),
+    ],
+    [
+      t("Продумать сайт", "Plan a website"),
+      t("Страницы и интерфейс", "Pages and interface"),
+      t("Предложи структуру сайта ", "Suggest a site structure for "),
+    ],
+    [
+      t("Проверить код", "Review code"),
+      t("Ошибки и анализ", "Bugs and analysis"),
+      t("Проверь код проекта и предложи исправления.", "Review the project and suggest fixes."),
+    ],
+    [
+      t("Оценить изменения", "Plan changes"),
+      t("Какие файлы затронуты", "Identify affected files"),
+      t("Объясни, какие файлы нужно изменить, чтобы ", "Explain which files need to change to "),
+    ],
+    [
+      t("Объяснить код", "Explain code"),
+      t("Структура проекта", "Project structure"),
+      t("Объясни структуру и работу проекта.", "Explain the structure and behavior of this project."),
+    ],
+  ] as const : [
     [
       t("Создать приложение", "Create an app"),
       t("Новый проект с нуля", "New project from scratch"),
@@ -59,12 +86,12 @@ export function CodeWelcome({ s }: { s: CodeSession }) {
       <p>
         {s.project
           ? t(
-              "Выберите быстрый сценарий или опишите новую задачу ниже.",
-              "Choose a shortcut or describe a new task below.",
+              "Агент получит сводку и имена файлов, затем сможет читать код. Закрытые пути укажите в .kernelignore. Вложения передаются только с текущим запросом.",
+              "The agent receives a summary and file names and can then read code. List private paths in .kernelignore. Attachments are sent only with the current request.",
             )
           : t(
-              "Откройте папку проекта и опишите задачу. Агент изучит код, внесёт изменения, запустит проверки и отчитается о работе.",
-              "Open a project folder and describe the task. The agent will review the code, make changes, run checks and report back.",
+              "Откройте папку проекта и опишите задачу. По умолчанию агент может только читать файлы. Правки и команды можно разрешить для выбранного проекта.",
+              "Open a folder and describe the task. The agent starts in read-only mode. You can enable edits and commands for the selected project.",
             )}
       </p>
       <div className="chat-suggestions kc-suggestions">
@@ -147,7 +174,7 @@ export function CodeComposer({
     !!s.run ||
     !!noVision ||
     overLimit ||
-    (!s.mock && !!s.project && (s.offline || !model || s.refreshing));
+    (!s.mock && !!s.project && (s.offline || !model || s.refreshing || !!s.capabilityError));
   const send = () => {
     if (!cannotSend && (text.trim() || files.length)) void s.send();
   };
@@ -464,30 +491,17 @@ export function CodeComposer({
                   <Icon name="refresh" />
                   {t("Обновить список моделей", "Refresh model list")}
                 </Button>
-                <label htmlFor="codeThinking">{tr("Уровень мышления")}</label>
-                <div className="cselect">
-                  <Button
-                    id="codeThinking"
-                    onKeyDown={handleChoiceKeyDown}
-                    className="set-select cs-btn"
-                    aria-haspopup="listbox"
-                    aria-expanded="false"
-                    disabled={locked || (!s.mock && !model)}
-                    onClick={(e) =>
-                      openChoices(
-                        e.currentTarget,
-                        Object.entries(levelLabels).map(([value, label]) => ({
-                          value,
-                          label,
-                        })),
-                        s.level,
-                        (level) => s.chooseLevel(level as Level),
-                      )
-                    }
-                  >
-                    <span className="cs-label">{levelLabels[s.level]}</span>
-                  </Button>
-                </div>
+                <ThinkingSlider
+                  id="codeThinking"
+                  label={tr("Уровень мышления")}
+                  options={Object.entries(levelLabels).map(([value, label]) => ({
+                    value,
+                    label,
+                  }))}
+                  value={s.level}
+                  disabled={locked || (!s.mock && !model)}
+                  onChange={(level) => s.chooseLevel(level as Level)}
+                />
               </div>,
               document.body,
             )}

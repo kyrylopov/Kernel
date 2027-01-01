@@ -20,6 +20,7 @@ if errorlevel 1 goto :no_python
 set "PY_CMD=python"
 call %PY_CMD% --version || goto :python_failed
 :python_ready
+call %PY_CMD% -c "import sys; sys.exit(sys.version_info < (3, 11))" || goto :no_python
 
 set "BUILD_BASE=KernelAI-Developer"
 set "EXE_NAME=Kernel AI"
@@ -34,10 +35,10 @@ if exist "dist\%BUILD_NAME%" (
 )
 :build_name_ready
 
-echo [1/4] Testing and building the interface...
+echo [1/4] Installing the libraries and PyInstaller...
+call %PY_CMD% -m pip install -r requirements.txt pyinstaller==6.22.3 || goto :fail
+echo [2/4] Testing and building the interface...
 call %PY_CMD% scripts\build.py --check || goto :fail
-echo [2/4] Installing or updating PyInstaller...
-call %PY_CMD% -m pip install --upgrade pyinstaller || goto :fail
 
 echo [3/4] Building the application (this may take a few minutes)...
 call %PY_CMD% -m PyInstaller --noconfirm --clean --onefile --windowed --name "%EXE_NAME%" --icon assets\icon.ico --version-file assets\version_info.txt --add-data "frontend\dist;frontend\dist" --add-data "models.json;." --add-data "assets\icon.ico;assets" --add-data "assets\MicrosoftEdgeWebview2Setup.exe;." main.py || goto :fail
@@ -60,7 +61,7 @@ pause
 exit /b 0
 
 :no_python
-echo Python 3 was not found. Install Python 3 or create .venv\Scripts\python.exe.
+echo Python 3.11 or newer was not found. Install it or create .venv\Scripts\python.exe.
 goto :fail
 
 :python_failed

@@ -9,6 +9,8 @@ import re
 import stat
 from pathlib import Path, PureWindowsPath
 
+from .confidential import clean_code
+
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "env",
     "dist", "build", ".idea", ".vscode", "target", ".next", ".nuxt", ".svelte-kit",
@@ -17,7 +19,11 @@ IGNORED_DIRS = {
 SECRET_PATTERN = re.compile(
     r"(^\.env(\.(?!example$|sample$|template$).*)?$|^id_(rsa|dsa|ecdsa|ed25519).*$|"
     r".*\.(pem|key|pfx|p12|kdbx)$|^credentials.*$|^secrets?(\..*)?$|^\.npmrc$|^\.netrc$|"
-    r"^\.git-credentials$|.*_rsa$|.*_ed25519$)", re.I)
+    r"^\.git-credentials$|.*_rsa$|.*_ed25519$|"
+    r"(?:service[-_]?account(?:[-_]?key)?|client[-_]?secret|application_default_credentials)"
+    r"(?:[-_].*)?\.json|.*firebase-adminsdk.*\.json|"
+    r"(?:tokens?|oauth|passwords?|cookies?|auth)\.(?:json|txt|ya?ml|csv)|"
+    r".*\.tfstate(?:\..*)?)", re.I)
 LANGUAGE_BY_EXT = {
     ".py": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
     ".ts": "TypeScript", ".tsx": "TypeScript", ".jsx": "JavaScript", ".html": "HTML",
@@ -45,14 +51,16 @@ MAX_SEARCH_FILE = 512 * 1024
 
 IGNORED_DIRS.update({".buildenv", ".cache", ".tox", ".nox", ".gradle", ".turbo",
                      "aimodelstore", "aimodelstore-developer", "kernel_code"})
-SECRET_NAMES = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".pypirc",
+# Skipped inside a project, but a project itself may be kept in a folder with such an ordinary name.
+ORDINARY_DIRS = {"env", "dist", "build", "target", "coverage"}
+SECRET_NAMES = {".kernelignore", ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".pypirc",
                 ".gitconfig", ".gitmodules", ".vault", "kubeconfig", "auth.json",
-                ".codex", ".envrc", ".bash_history", ".zsh_history", ".credentials"}
-PRIVATE_CONTENT = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:ghp_|github_pat_)[a-zA-Z0-9_]{20,}|AKIA[A-Z0-9]{16})\b|"
-    r"""(?i:\b(?:password|passwd|api[_-]?key|access[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["'][^"'$\r\n]{6,}["'])"""
-)
+                ".codex", ".envrc", ".bash_history", ".zsh_history", ".credentials",
+                ".terraform", ".terraformrc", ".direnv", ".htpasswd", ".pgpass", ".my.cnf",
+                ".password-store", "_netrc", ".vault-token", ".yarnrc", ".yarnrc.yml",
+                ".python_history", "consolehost_history.txt", "pip.ini", "pip.conf", "nuget.config"}
+SECRET_EXTENSIONS = (".ppk", ".jks", ".keystore", ".ovpn", ".gpg", ".sqlite", ".sqlite3",
+                     ".db", ".kdb", ".p8", ".pkcs12", ".keychain", ".keychain-db")
 
 
 class PathOutsideProject(PermissionError):
@@ -136,8 +144,9 @@ def decode_text(raw):
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError("Требуется текстовый файл в UTF-8.") from exc
-    if PRIVATE_CONTENT.search(text):
-        raise PermissionError("В файле обнаружены конфиденциальные данные.")
+    # Check the whole file before selecting a line range, truncating or searching.
+    if clean_code(text) != text:
+        raise PermissionError("В файле обнаружены конфиденциальные данные (секреты).")
     return text
 
 
@@ -150,9 +159,52 @@ class ProjectFS:
         self._root_info = checked_stat(path)
         if not stat.S_ISDIR(self._root_info.st_mode):
             raise NotADirectoryError(str(root))
-        if self.is_secret(str(path)) or any(p.casefold() in IGNORED_DIRS for p in path.parts):
+        if self.is_secret(str(path)) or any(p.casefold() in IGNORED_DIRS - ORDINARY_DIRS for p in path.parts):
             raise PathOutsideProject("Недоступная папка проекта.")
         self.check_root()
+        self.exclusions = self._load_exclusions()
+        self.policy_id = (hashlib.sha256("\n".join(sorted(self.exclusions)).encode()).hexdigest()
+                          if self.exclusions else None)
+
+    def _load_exclusions(self):
+        """Deny-only root-relative paths. Project files cannot re-enable built-in exclusions."""
+        policy = self.root / ".kernelignore"
+        try:
+            raw = checked_bytes(policy, 64 * 1024)
+        except FileNotFoundError:
+            return frozenset()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise PermissionError("Не удалось безопасно прочитать .kernelignore (до 64 КиБ).") from exc
+        paths = set()
+        try:
+            for line in raw.decode("utf-8-sig").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("!") or any(c in line for c in "*?[]"):
+                    raise ValueError
+                path = relative_name(line).casefold()
+                paths.add(path)
+                if len(paths) > 1024:
+                    raise ValueError
+        except (ValueError, PermissionError) as exc:
+            raise PermissionError("Проверьте .kernelignore. Нужны относительные пути без масок, до 1024 строк.") from exc
+        return frozenset(paths)
+
+    def excluded(self, name):
+        if not self.exclusions:
+            return False
+        path = name.casefold()
+        while path:
+            if path in self.exclusions:
+                return True
+            path = path.rpartition("/")[0]
+        return False
+
+    def check_mutation(self, name):
+        # A parent rename, deletion or restore would also affect protected children.
+        if self.excluded(name) or any(p.startswith(name.casefold() + "/") for p in self.exclusions):
+            raise PermissionError("Изменение затрагивает исключение из .kernelignore.")
 
     def check_root(self):
         if self.root.resolve() != self.root or not os.path.samestat(self._root_info, checked_stat(self.root)):
@@ -167,12 +219,14 @@ class ProjectFS:
         for part in str(rel).replace("\\", "/").split("/"):
             name = part.casefold()
             if (name in SECRET_NAMES or SECRET_PATTERN.fullmatch(name)
-                    or name.endswith((".ppk", ".jks", ".keystore", ".ovpn", ".gpg", ".sqlite", ".sqlite3"))):
+                    or name.endswith(SECRET_EXTENSIONS) or clean_code(part) != part):
                 return True
         return False
 
     def resolve(self, rel: str, must_exist: bool = False) -> Path:
         name = relative_name(rel, root_ok=True)
+        if self.excluded(name):
+            raise PermissionError("Путь исключён в .kernelignore.")
         if self.is_secret(name) or any(p.casefold() in IGNORED_DIRS for p in name.split("/")):
             raise PermissionError("Доступ к служебным файлам и секретам запрещён.")
         self.check_root()
@@ -211,6 +265,8 @@ class ProjectFS:
                 if name.casefold() in IGNORED_DIRS or self.is_secret(name):
                     continue
                 rel = name if base == "." else f"{base}/{name}"
+                if self.excluded(rel):
+                    continue
                 try:
                     if relative_name(rel) != rel:
                         continue
@@ -287,7 +343,7 @@ class ProjectFS:
                         return {"ok": True, "results": results, "truncated": True, "scanned": scanned}
         return {"ok": True, "results": results, "truncated": bool(errors), "scanned": scanned}
 
-    def summary(self):
+    def summary(self, *, include_readme=True):
         languages, configs, entries, errors = {}, [], [], []
         files = directories = size = 0
         readme = None
@@ -305,7 +361,8 @@ class ProjectFS:
                 configs.append(rel)
             if rel in ENTRY_CANDIDATES:
                 entries.append(rel)
-            if not readme and rel.casefold() in ("readme.md", "readme.rst") and length <= MAX_AGENT_READ:
+            if (include_readme and not readme and rel.casefold() in ("readme.md", "readme.rst")
+                    and length <= MAX_AGENT_READ):
                 try:
                     readme = self.read_text(rel)["text"][:800]
                 except (OSError, ValueError, RuntimeError):

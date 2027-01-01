@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -44,6 +45,24 @@ class DeveloperTests(unittest.TestCase):
                 self.assertFalse(value, key)
         self.assertEqual(Path(core.data_dir()).name, "AIModelStore-Developer")
         self.assertEqual(Path(core.models_file()), self.api._catalog_path)
+
+    def test_one_dictation_limit_everywhere(self):
+        def record(seconds):
+            raw = io.BytesIO()
+            with wave.open(raw, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(bytes(32000 * seconds))
+            return raw.getvalue()
+
+        for saved, seconds in (({}, core.DICTATION_DEFAULT_SECONDS), ({"dictation_max_seconds": 120}, 120),
+                               ({"dictation_max_seconds": 1234}, core.DICTATION_DEFAULT_SECONDS)):
+            with self.subTest(saved), patch.object(self.api, "settings", saved):
+                self.assertEqual(self.api.bootstrap()["voice"]["dictation_seconds"], seconds)
+                self.api._validate_wav(record(seconds))
+                with self.assertRaises(ValueError):
+                    self.api._validate_wav(record(seconds + 2))
 
     def test_metrics_use_shared_system_samples(self):
         readings = [
@@ -106,15 +125,115 @@ class DeveloperTests(unittest.TestCase):
             self.assertTrue(self.api.delete_chats(["a", "b", "b", "missing"])["ok"])
             save.assert_called_once_with([chats[2]])
         self.assertEqual(core.load_chats(), [chats[2]])
-        self.assertEqual(self.events, [("history_changed", [chats[2]])])
+        self.assertEqual(self.events, [("history_changed", [{"id": "c", "title": "c"}])])
         self.assertTrue(stop.is_set())
         self.assertTrue(self.api.delete_chats(["c"])["ok"])
         self.assertEqual(core.load_chats(), [])
 
+    def test_window_gets_only_the_messages_that_changed(self):
+        photo = {"role": "user", "content": "Что тут?", "images": ["x" * 1000]}
+        reply = {"role": "assistant", "content": "Кот"}
+        a, b = (self.api._save_chat(None, "demo", [photo]) for _ in "ab")
+        for action, messages in (
+                (lambda: self.api._save_chat(a, None, [photo, reply]), {a: [photo, reply], b: None}),
+                (lambda: self.api.rename_chat(a, "Кот"), {a: None, b: None}),
+                (lambda: self.api.replace_chat_messages(b, [reply]), {a: None, b: [reply]}),
+                (lambda: self.api.delete_chat(b), {a: None})):
+            self.events.clear()
+            action()
+            [(name, chats)] = self.events
+            self.assertEqual((name, {chat["id"]: chat.get("messages") for chat in chats}),
+                             ("history_changed", messages))
+        self.assertEqual((chats[0]["title"], chats[0]["model"]), ("Кот", "demo"))
+        self.assertEqual(core.load_chats(), self.api.get_chats())
+        self.assertEqual(self.api.get_chats()[0]["messages"], [photo, reply])
+
+    def restart(self, name, data):
+        """Start the program again with the given bytes in one of its files."""
+        path = Path(core.data_dir()) / name
+        path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        api = KernelAPI()
+        api.developer_settings["force_offline"] = True
+        self.addCleanup(api.close)
+        api._emit = lambda *_: None
+        return api, path
+
+    def test_damaged_history_entries_do_not_hide_the_rest(self):
+        message = {"role": "user", "content": "Привет"}
+        chats = [
+            {"id": "a", "title": "A", "messages": [message, {"role": "system", "content": "x"}, "x", message]},
+            {"id": "b", "title": 5, "messages": [message], "updated": "вчера", "model": 1},
+            {"id": 7, "title": "C", "messages": []}, "x", {"id": "d", "messages": {}},
+        ]
+        api, path = self.restart("chats.json", chats)
+        raw = path.read_bytes()
+        self.assertEqual([(c["id"], c["title"], len(c["messages"])) for c in api.get_chats()],
+                         [("a", "A", 2), ("b", "Чат", 1)])
+        data = api.bootstrap()
+        self.assertFalse(data["history_error"])
+        [problem] = data["load_problems"]
+        self.assertEqual({k: problem[k] for k in ("what", "loaded", "chats", "messages")},
+                         {"what": "chats", "loaded": 2, "chats": 3, "messages": 2})
+        self.assertEqual(Path(problem["copy"]).read_bytes(), raw)
+        # New chats can be saved again, and the untouched original stays in the copy.
+        chat_id = api._save_chat(None, "demo", [message])
+        self.assertEqual(Path(problem["copy"]).read_bytes(), raw)
+        self.assertEqual(sorted(c["id"] for c in core.load_chats()), sorted(["a", "b", chat_id]))
+
+    def test_chats_are_recovered_from_a_cut_or_broken_file(self):
+        text = 'Кавычка " и скобка {\n  {"id": "не чат"}'
+        chats = [{"id": n, "title": n, "messages": [{"role": "user", "content": text}]} for n in "abc"]
+        core.save_chats(chats)
+        whole = Path(core.chats_path()).read_bytes()
+        cases = {
+            "cut": (whole[:whole.rindex(b'"title"')], ["a", "b"], 1),
+            "middle": (whole.replace(b'"title": "b"', b'"title": "b'), ["a", "c"], 1),
+            "bytes": (whole.replace(b'"title": "a"', b'"title": "\xff"'), ["a", "b", "c"], 0),
+            "zeros": (b"\0" * 4096, [], 0),
+            "empty": (b"", [], 0),
+            "object": (b"{}", [], 0),
+        }
+        for name, (raw, ids, lost) in cases.items():
+            with self.subTest(name):
+                api, path = self.restart("chats.json", raw)
+                self.assertEqual([c["id"] for c in api.get_chats()], ids)
+                [problem] = api.load_problems
+                self.assertEqual((problem["loaded"], problem["chats"]), (len(ids), lost))
+                self.assertEqual(Path(problem["copy"]).read_bytes(), raw)
+                if ids:
+                    self.assertEqual(api.get_chats()[0]["messages"][0]["content"], text)
+
+    def test_unreadable_history_without_a_copy_is_never_overwritten(self):
+        with patch.object(core.shutil, "copy2", side_effect=OSError("disk full")):
+            api, path = self.restart("chats.json", b"[")
+            settings_api, settings = self.restart("settings.json", b"{")
+        self.assertTrue(api.bootstrap()["history_error"])
+        with self.assertRaises(OSError):
+            settings_api._save_chat(None, "demo", [{"role": "user", "content": "x"}])
+        self.assertFalse(settings_api.update_setting("language", "en")["ok"])
+        self.assertIn({"what": "settings", "copy": None}, settings_api.load_problems)
+        self.assertEqual((path.read_bytes(), settings.read_bytes()), (b"[", b"{"))
+
+    def test_damaged_settings_are_kept_aside(self):
+        for raw in (b"{", b"[]", b"null", b"\0\0", b"\xff"):
+            with self.subTest(raw):
+                api, path = self.restart("settings.json", raw)
+                self.assertEqual(api.bootstrap()["settings"], {})
+                [problem] = api.load_problems
+                self.assertEqual(problem["what"], "settings")
+                self.assertTrue(api.update_setting("language", "en")["ok"])
+                self.assertEqual(core.load_settings(), {"language": "en"})
+                self.assertEqual(Path(problem["copy"]).read_bytes(), raw)
+                path.write_bytes(raw)
+        # The same damaged file is not copied at every start.
+        before = sorted(p.name for p in path.parent.iterdir())
+        self.restart("settings.json", b"{}")
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), before)
+
     def test_ollama_stream(self):
-        frames = [{"message":{"content":"hi"}},{"done":True,"eval_count":2,"eval_duration":1000000000}]
+        frames =[{"message":{"content":"hi"}},{"done":True,"eval_count":2,"eval_duration":1000000000}]
         stream = io.BytesIO(b"".join(json.dumps(f).encode()+b"\n" for f in frames))
-        with patch.object(core, "ollama_request", return_value=stream):
+        with patch.object(core, "open_ollama_stream", return_value=stream):
             result = self.api._stream_chat_once({}, "test", threading.Event(), False)
         self.assertEqual((result["answer"], result["speed"], result["reported"]), ("hi",2,2))
         self.assertEqual(self.events[0][1]["text"], "hi")
@@ -132,6 +251,32 @@ class DeveloperTests(unittest.TestCase):
             core.download_to(response.geturl(), str(dest), lambda n, total: progress.append((n, total)))
         self.assertEqual(dest.read_bytes(), body)
         self.assertEqual(progress, [(4, 400), (400, 400)])
+
+    def test_cut_download_is_not_accepted(self):
+        response = io.BytesIO(b"half")
+        response.headers = {"Content-Length": "8"}
+        response.geturl = lambda: "https://example.test/download"
+        dest = Path(core.data_dir()) / "test.bin"
+        dest.write_bytes(b"previous")
+        with patch("urllib.request.urlopen", return_value=response), patch.object(core.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "не полностью"):
+                core.download_to(response.geturl(), str(dest))
+        self.assertEqual(dest.read_bytes(), b"previous")
+        self.assertFalse(Path(str(dest) + ".part").exists())
+
+    def test_cut_speech_files_are_not_ready(self):
+        folder = core.data_dir()
+        with patch.object(core, "whisper_dir", return_value=folder), patch.object(core, "tts_dir", return_value=folder), \
+                patch.object(core, "find_piper_exe", return_value="piper.exe"):
+            voice = Path(core.tts_voice_path("denis"))
+            voice.parent.mkdir()
+            for path in (Path(core.whisper_model_path("small")), voice, Path(str(voice) + ".json")):
+                path.write_bytes(b"x")
+            for check, size in ((lambda: core.whisper_model_ready("small"), 487_601_967),
+                                (lambda: core.tts_ready("denis"), 63_221_984)):
+                for shift, ready in ((-1, False), (0, True)):
+                    with patch.object(core.os.path, "getsize", return_value=size + shift):
+                        self.assertIs(check(), ready, (size, shift))
 
     def test_speed_meter(self):
         meter = core.SpeedMeter()
@@ -214,32 +359,29 @@ class DeveloperTests(unittest.TestCase):
 
     def test_windows_process_display_name(self):
         root = Path(core.PROJECT_DIR)
-        spec = (root / "KernelAI-Developer.spec").read_text(encoding="utf-8")
-        self.assertIn("name='Kernel AI'", spec)
-        self.assertIn("version='assets/version_info.txt'", spec)
+        bat = (root / "build_exe.bat").read_text(encoding="utf-8")
+        self.assertIn('set "EXE_NAME=Kernel AI"', bat)
+        self.assertIn('--name "%EXE_NAME%"', bat)
+        self.assertIn(r"--version-file assets\version_info.txt", bat)
         version = (root / "assets" / "version_info.txt").read_text(encoding="utf-8")
         self.assertIn("StringStruct(u'FileDescription', u'Kernel AI')", version)
         self.assertIn("StringStruct(u'OriginalFilename', u'Kernel AI.exe')", version)
 
     def test_single_file_build_bundles_everything(self):
         # The shipped .exe must run alone on a clean Windows: no _internal
-        # folder, no Python. The spec therefore packs binaries and resources
-        # (interface, catalogue, icon, WebView2 bootstrapper) into one EXE.
+        # folder, no Python. The build therefore packs the resources (interface,
+        # catalogue, icon, WebView2 bootstrapper) into one EXE.
         root = Path(core.PROJECT_DIR)
-        spec = (root / "KernelAI-Developer.spec").read_text(encoding="utf-8")
-        self.assertNotIn("COLLECT", spec)
-        self.assertIn("a.binaries", spec)
-        self.assertIn("a.datas", spec)
-        for bundled in ("frontend/dist", "models.json", "assets/icon.ico",
-                        "MicrosoftEdgeWebview2Setup.exe"):
-            self.assertIn(bundled, spec)
+        bat = (root / "build_exe.bat").read_text(encoding="utf-8")
+        for bundled in (r"frontend\dist;frontend\dist", "models.json;.", r"assets\icon.ico;assets",
+                        r"assets\MicrosoftEdgeWebview2Setup.exe;."):
+            self.assertIn(f'--add-data "{bundled}"', bat)
         bootstrapper = root / "assets" / "MicrosoftEdgeWebview2Setup.exe"
         self.assertTrue(bootstrapper.is_file())
         self.assertGreater(bootstrapper.stat().st_size, 1_000_000)
         app = (root / "backend" / "app.py").read_text(encoding="utf-8")
         self.assertIn("_MEIPASS", app)
         self.assertIn("ensure_webview2()", app)
-        bat = (root / "build_exe.bat").read_text(encoding="utf-8")
         self.assertIn("--onefile", bat)
         self.assertIn('certutil -hashfile "%EXE_PATH%" SHA256', bat)
         self.assertIn("SHA-256: %HASH%", bat)

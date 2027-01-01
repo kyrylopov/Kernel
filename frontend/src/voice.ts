@@ -1,7 +1,7 @@
 import type { Dialogs, Dialog, DialogResult } from "./uiTypes";
 import type { Settings } from "./chatApi";
-import { errorMessage } from "./dom";
-import { tr } from "./i18n";
+import { errorMessage, required } from "./dom";
+import { tr, trb } from "./i18n";
 import { resampleAudio, arrayBufferToBase64, encodeWav } from "./audio";
 import { state } from "./chatStore";
 import { api } from "./chatApi";
@@ -12,6 +12,7 @@ export function createVoice({
   installVoiceFlow,
   installWhisperFlow,
   openModal,
+  refreshVoiceStatus,
   saveDraft,
   setSetting,
   toast,
@@ -20,8 +21,13 @@ export function createVoice({
   autoGrow(): void;
   draftKey(id?: string | null): string;
   saveDraft(): void;
-  installVoiceFlow: (voice: string, text: string) => Promise<void>;
+  installVoiceFlow: (
+    voice: string,
+    text: string,
+    changed: boolean,
+  ) => Promise<void>;
   installWhisperFlow(): Promise<void>;
+  refreshVoiceStatus(): void;
   openModal(opts: Dialog): Promise<DialogResult>;
   setSetting<K extends keyof Settings>(
     key: K,
@@ -91,7 +97,7 @@ export function createVoice({
       activeSpeech = null;
       emitTtsState(false);
       if (r.need_install) {
-        await installVoiceFlow(r.voice, text);
+        await installVoiceFlow(r.voice, text, r.changed);
         return;
       }
       toast(r.error);
@@ -210,7 +216,7 @@ export function createVoice({
       const source = ctx.createMediaStreamSource(state.voiceStream);
       state.voiceSource = source;
       const processor = ctx.createScriptProcessor(4096, 1, 1);
-      const seconds = state.settings.dictation_max_seconds || 120;
+      const seconds = required(state.settings.dictation_max_seconds);
       const limit = state.voiceRate * seconds;
       processor.onaudioprocess = (e) => {
         if (state.processor !== processor || state.voiceSamples >= limit)
@@ -323,7 +329,11 @@ export function createVoice({
         autoGrow();
         saveDraft();
         $("promptInput").focus();
-      } else toast((r && r.error) || tr("Не удалось распознать речь."));
+      } else {
+        toast(trb(r && r.error) || tr("Не удалось распознать речь."));
+        /* if Whisper is missing or was changed, the next click on the microphone offers to install it */
+        refreshVoiceStatus();
+      }
     } catch (e) {
       toast(
         tr("Не удалось распознать речь: {e}", {

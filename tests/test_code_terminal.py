@@ -26,6 +26,7 @@ class CodeTerminalTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, APPDATA=temp, LOCALAPPDATA=temp,
                                      KERNEL_TEST_ENV="private"))
         self.enterContext(patch.object(core, "ollama_request", side_effect=AssertionError))
+        self.enterContext(patch.object(core, "open_ollama_stream", side_effect=AssertionError))
         self.enterContext(patch.object(core, "unload_all"))
         self.root = Path(temp).resolve() / "Проект с пробелами"
         self.root.mkdir()
@@ -42,8 +43,9 @@ class CodeTerminalTests(unittest.TestCase):
         project = self.api._code_open_project(str(self.root))
         self.assertTrue(project["ok"], project)
         self.pid = project["project"]["id"]
+        self.assertTrue(self.api.code_set_read_only(self.pid, False)["ok"])
         self.tid = self.api.code_create_task(self.pid)["task"]["id"]
-        self.run = Run(self.pid, self.tid, str(self.root))
+        self.run = Run(self.pid, self.tid, str(self.root), read_only=False, project_identity=self.fs.identity)
 
     def emit(self, event, data):
         self.events.append((event, data))
@@ -78,7 +80,11 @@ class CodeTerminalTests(unittest.TestCase):
         self.assertTrue(self.done.wait(3))
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["stderr"], "warning")
-        self.assertEqual(result["stdout"], str(self.root) + "\nпривет")
+        cwd, greeting = result["stdout"].splitlines()
+        self.assertNotEqual(Path(cwd), self.root)
+        self.assertEqual(Path(cwd).name, "workspace")
+        self.assertFalse(Path(cwd).exists())
+        self.assertEqual(greeting, "привет")
         self.assertEqual(command_result(result).status, "ok")
         events = [(name, d) for name, d in self.events if name.startswith("code_terminal_")]
         self.assertEqual(events[0][0], "code_terminal_started")
@@ -104,6 +110,60 @@ class CodeTerminalTests(unittest.TestCase):
         self.assertNotIn("synthetic-secret", result["output"])
         self.assertTrue(result["output"].endswith("end"))
 
+    def test_isolated_copy_omits_private_data_and_discards_writes(self):
+        source = self.write("ordinary.txt", "original")
+        self.write(".env", "synthetic")
+        self.write("settings.txt", "password=synthetic-secret")
+        self.write(".git/HEAD", "fixture")
+        plan = self.python(
+            "from pathlib import Path\n"
+            "assert Path('ordinary.txt').read_text() == 'original'\n"
+            "assert not any(Path(p).exists() for p in ('.env', 'settings.txt', '.git'))\n"
+            "Path('ordinary.txt').write_text('session only')\n"
+            "Path('new.txt').write_text('not published')\n"
+            "print('isolated')"
+        )
+        result = self.manager.wait(self.run, plan)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["stdout"], "isolated")
+        self.assertEqual(source.read_text(), "original")
+        self.assertFalse((self.root / "new.txt").exists())
+
+    def test_permission_and_identity_checked_before_staging(self):
+        plan = self.python("print('never')")
+        with patch.object(terminal, "start_isolated") as start:
+            for run in (Run(self.pid, self.tid, str(self.root), project_identity=self.fs.identity),
+                        Run(self.pid, self.tid, str(self.root), read_only=False, project_identity="changed")):
+                with self.assertRaises(PermissionError):
+                    self.manager.start(run, plan)
+            start.assert_not_called()
+
+    def test_unconfirmed_token_never_resumes_and_removes_profile(self):
+        from backend.services.code.win_container import Container, Process
+        paths = []
+
+        def reject(box, process):
+            paths.append(box.work)
+            raise PermissionError("isolation not confirmed")
+
+        with patch.object(Container, "_verify_token", reject), patch.object(Process, "resume") as resume:
+            with self.assertRaisesRegex(PermissionError, "isolation not confirmed"):
+                self.manager.start(self.run, self.python("print('never')"))
+            resume.assert_not_called()
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
+        self.assertFalse(self.manager.entries)
+
+    def test_unavailable_container_fails_closed(self):
+        plan = self.python("print('must not start')")
+        with patch("backend.services.code.sandbox.Container.create", side_effect=OSError("unavailable")), \
+                patch("backend.services.code.sandbox.Container.spawn") as spawn, patch("subprocess.Popen") as popen:
+            with self.assertRaises(PermissionError):
+                self.manager.start(self.run, plan)
+            spawn.assert_not_called()
+            popen.assert_not_called()
+        self.assertFalse(self.manager.entries)
+
     def test_timeout_and_cancelled_run(self):
         result = self.manager.wait(self.run, self.python("import time; time.sleep(20)", timeout=.25))
         self.assertTrue(result["timed_out"])
@@ -120,7 +180,7 @@ class CodeTerminalTests(unittest.TestCase):
         first, reused = self.manager.start(self.run, plan)
         self.assertFalse(reused)
         self.assertEqual(self.manager.start(self.run, plan), (first, True))
-        other = Run(self.pid, self.tid, str(self.root))
+        other = Run(self.pid, self.tid, str(self.root), read_only=False, project_identity=self.fs.identity)
         second, reused = self.manager.start(other, plan)
         self.assertFalse(reused)
         self.assertNotEqual(first.command_id, second.command_id)
@@ -239,13 +299,24 @@ class CodeTerminalTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 python_command(self.root)
         executable = self.write(".venv/Scripts/python.exe", "fixture only")
-        self.assertEqual(python_command(self.root), (str(executable),))
+        self.assertNotEqual(python_command(self.root), (str(executable),))
         self.write("app.py", "print('ok')")
         plan = launch_plan(self.fs, "app.py")
-        self.assertIn(str(executable), plan.display())
+        self.assertNotIn(str(executable), plan.display())
         self.write(".venv/Scripts/python.exe", "different file")
-        with self.assertRaises(PermissionError):
-            plan.verify()
+        plan.verify()  # The untrusted environment was never selected.
+
+    @unittest.skipUnless(os.name == "nt", "Windows PATH")
+    def test_microsoft_store_stub_is_not_python(self):
+        stub = self.write("Microsoft/WindowsApps/python.exe", "").parent
+        with patch.object(sys, "frozen", True, create=True):
+            with patch.dict(os.environ, PATH=str(stub) + "\\"), self.assertRaisesRegex(RuntimeError, "Python не найден"):
+                python_command(self.root)
+            real = self.root.parent / "Python" / "python.exe"
+            real.parent.mkdir()
+            real.write_bytes(b"fixture only")
+            with patch.dict(os.environ, PATH=os.pathsep.join((str(stub), str(real.parent)))):
+                self.assertEqual(python_command(self.root), (str(real),))
 
     @unittest.skipUnless(os.name == "nt", "Windows cmd.exe")
     def test_batch_file_and_arguments_with_spaces(self):
@@ -272,6 +343,7 @@ class CodeTerminalTests(unittest.TestCase):
         key = reply["command_id"]
         self.assertTrue(self.output.wait(5))
         self.assertIn("готово", self.api.code_terminal_output(key)["text"])
+        self.assertFalse(self.api.code_set_read_only(self.pid, True)["ok"])
         other = self.root.parent / "other"
         other.mkdir()
         self.assertTrue(self.api._code_open_project(str(other))["ok"])
@@ -305,11 +377,11 @@ class CodeTerminalTests(unittest.TestCase):
         self.assertEqual(result.status, "ok", result.text)
         self.assertIn("Ran 1 test", result.text)
         approvals = [d for name, d in self.events if name == "code_approval_request"]
-        self.assertEqual(len(approvals), 1)
-        self.assertIn("tests/test_demo.py", approvals[0]["details"])
+        self.assertEqual(len(approvals), 2)
+        self.assertIn("tests/test_demo.py", approvals[1]["details"])
         executed = [list(e.plan.argv) for e in self.manager.entries.values()]
         self.assertEqual(len(executed), 2)
-        self.assertEqual(executed, approvals[0]["payload"]["commands"])
+        self.assertEqual([[args] for args in executed], [a["payload"]["commands"] for a in approvals])
 
     def test_tests_changed_before_and_between_verification_steps(self):
         self.write("main.py", "x = 1")

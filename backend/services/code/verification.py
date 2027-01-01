@@ -7,6 +7,8 @@ from .project_fs import ProjectFS, checked_stat
 
 def _discovery(fs):
     """Track test*.py and package initializers without importing project code."""
+    if fs.excluded("tests"):
+        return "tests", ()
     directory = "tests" if fs.resolve("tests").is_dir() else "."
     pending = [fs.resolve(directory, must_exist=True)]
     files = []
@@ -14,6 +16,9 @@ def _discovery(fs):
     while pending:
         folder = pending.pop()
         for path in folder.iterdir():
+            rel = path.relative_to(fs.root).as_posix()
+            if fs.excluded(rel) or fs.excluded(rel + "/__init__.py"):
+                continue
             if path.is_dir():
                 checked_stat(path)
                 init = path / "__init__.py"

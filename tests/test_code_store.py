@@ -5,8 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from backend.services.code.project_fs import ProjectFS
 from backend.storage import code_store
-from backend.storage.code_store import CodeStore
+from backend.storage.code_store import CodeStore, ProjectReplaced
 
 
 class TestCodeStore(unittest.TestCase):
@@ -47,6 +48,42 @@ class TestCodeStore(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.store.add_project(self.project)
 
+    def test_replaced_folder_opens_only_when_the_user_accepts_it(self):
+        def recreate(name):
+            self.project.rename(self.project.with_name(name))
+            self.project.mkdir()
+            return ProjectFS(self.project).identity
+
+        first = recreate("old")
+        with self.assertRaises(ProjectReplaced):
+            self.store.add_project(self.project)
+        second = recreate("older")
+        # Consent is given for one particular folder, not for whatever stands at the path later.
+        with self.assertRaises(ProjectReplaced):
+            self.store.add_project(self.project, accepted=first)
+        with self.assertRaises(PermissionError):
+            self.store.get_project(self.pid)
+        self.assertEqual(self.store.add_project(self.project, accepted=second)["id"], self.pid)
+        self.assertEqual(self.store.get_project(self.pid)["last_task_id"], self.tid)
+        self.assertEqual([t["id"] for t in self.store.list_tasks(self.pid)], [self.tid])
+        # The new folder is remembered, so it is not questioned again.
+        self.store.close_project(self.pid)
+        self.assertEqual(self.store.add_project(self.project)["id"], self.pid)
+
+    def test_damaged_task_does_not_hide_the_others(self):
+        broken = self.store.create_task(self.pid, "Битая")
+        path = self.store.task_path(self.pid, broken["id"])
+        path.write_bytes(b'{"id": ')
+        foreign = path.with_name("task - copy.json")
+        foreign.write_text("{}")
+        damaged = []
+        self.assertEqual([t["id"] for t in self.store.list_tasks(self.pid, damaged)], [self.tid])
+        self.assertEqual(sorted(damaged), sorted([str(path), str(foreign)]))
+        self.assertEqual(path.read_bytes(), b'{"id": ')
+        self.assertEqual(self.store.count_tasks(self.pid), 3)
+        self.assertTrue(self.store.delete_task(self.pid, self.tid))
+        self.assertTrue(path.is_file())
+
     def test_delete_and_stale_task(self):
         other = self.store.create_task(self.pid, "Старая")
         self.store.delete_task(self.pid, other["id"])
@@ -80,8 +117,9 @@ class TestCodeStore(unittest.TestCase):
                 self.store.change_folder(self.pid, self.tid, bad)
         path = self.store.task_path(self.pid, self.tid)
         path.write_text(json.dumps(dict(self.task, project_id="other")))
+        self.assertEqual(self.store.list_tasks(self.pid), [])
         with self.assertRaises(ValueError):
-            self.store.list_tasks(self.pid)
+            self.store.get_task(self.pid, self.tid)
         with self.assertRaises(ValueError):
             self.store.save_task(self.task)
 

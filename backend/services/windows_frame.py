@@ -48,6 +48,12 @@ class MonitorInfo(ct.Structure):
                 ("work", wt.RECT), ("flags", wt.DWORD)]
 
 
+class WindowPlacement(ct.Structure):
+    _fields_ = [("length", wt.UINT), ("flags", wt.UINT),
+                ("showCmd", wt.UINT), ("ptMinPosition", wt.POINT),
+                ("ptMaxPosition", wt.POINT), ("rcNormalPosition", wt.RECT)]
+
+
 user = ct.WinDLL("user32", use_last_error=True)
 controls = ct.WinDLL("comctl32", use_last_error=True)
 SubclassProc = ct.WINFUNCTYPE(ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
@@ -67,6 +73,8 @@ user.MonitorFromRect.argtypes = [ct.POINTER(wt.RECT), wt.DWORD]
 user.MonitorFromRect.restype = wt.HANDLE
 user.GetMonitorInfoW.argtypes = [wt.HANDLE, ct.POINTER(MonitorInfo)]
 user.GetWindowRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
+user.GetWindowPlacement.argtypes = [wt.HWND, ct.POINTER(WindowPlacement)]
+user.GetWindowPlacement.restype = wt.BOOL
 user.GetCursorPos.argtypes = [ct.POINTER(wt.POINT)]
 user.GetAsyncKeyState.argtypes = [ct.c_int]
 user.GetAsyncKeyState.restype = ct.c_short
@@ -125,6 +133,102 @@ def _frame(hwnd, message, wparam, lparam, subclass_id, data):
 
 def is_maximized(window):
     return bool(user.IsZoomed(window.native.Handle.ToInt64()))
+
+
+def clamp_window_rect(bounds, work_rect, min_size=(900, 600), intersects=True):
+    """Clamp saved (x, y, width, height) so it fits inside a visible monitor work area."""
+    wl, wt_, wr, wb = work_rect
+    work_w = max(1, wr - wl)
+    work_h = max(1, wb - wt_)
+    min_w = min(max(1, int(min_size[0])), work_w)
+    min_h = min(max(1, int(min_size[1])), work_h)
+    width = min(max(int(bounds["width"]), min_w), work_w)
+    height = min(max(int(bounds["height"]), min_h), work_h)
+    x = int(bounds["x"])
+    y = int(bounds["y"])
+    if not intersects:
+        x = wl + (work_w - width) // 2
+        y = wt_ + (work_h - height) // 2
+    else:
+        x = min(max(x, wl), wr - width)
+        y = min(max(y, wt_), wb - height)
+    return x, y, width, height
+
+
+def get_window_bounds(window):
+    """Return physical normal bounds plus maximized state from Win32 WINDOWPLACEMENT."""
+    try:
+        hwnd = window.native.Handle.ToInt64()
+        if not hwnd:
+            return None
+        maximized = bool(user.IsZoomed(hwnd))
+        placement = WindowPlacement()
+        placement.length = ct.sizeof(WindowPlacement)
+        if user.GetWindowPlacement(hwnd, ct.byref(placement)):
+            rect = placement.rcNormalPosition
+            width = rect.right - rect.left
+            height = rect.bottom - rect.top
+            if width > 0 and height > 0:
+                return {
+                    "x": int(rect.left),
+                    "y": int(rect.top),
+                    "width": int(width),
+                    "height": int(height),
+                    "maximized": maximized,
+                }
+        rect = wt.RECT()
+        if user.GetWindowRect(hwnd, ct.byref(rect)):
+            width = rect.right - rect.left
+            height = rect.bottom - rect.top
+            if width > 0 and height > 0:
+                return {
+                    "x": int(rect.left),
+                    "y": int(rect.top),
+                    "width": int(width),
+                    "height": int(height),
+                    "maximized": maximized,
+                }
+    except Exception as exc:
+        core.log_error("чтение положения окна", exc)
+    return None
+
+
+def apply_window_bounds(window, bounds):
+    """Apply saved normal bounds to the HWND before it is shown."""
+    if not isinstance(bounds, dict):
+        return False
+    try:
+        hwnd = window.native.Handle.ToInt64()
+        if not hwnd:
+            return False
+        rect = wt.RECT(
+            int(bounds["x"]),
+            int(bounds["y"]),
+            int(bounds["x"]) + int(bounds["width"]),
+            int(bounds["y"]) + int(bounds["height"]),
+        )
+        # MONITOR_DEFAULTTONULL (0) tells us if the saved position is completely off-screen.
+        monitor = user.MonitorFromRect(ct.byref(rect), 0)
+        intersects = bool(monitor)
+        if not monitor:
+            monitor = user.MonitorFromRect(ct.byref(rect), 2)  # MONITOR_DEFAULTTONEAREST
+        info = MonitorInfo(ct.sizeof(MonitorInfo))
+        if not monitor or not user.GetMonitorInfoW(monitor, ct.byref(info)):
+            return False
+        scale = float(getattr(window.native, "_scale", 1.0) or 1.0)
+        min_w, min_h = getattr(window, "min_size", (900, 600)) or (900, 600)
+        scaled_min = (max(1, round(min_w * scale)), max(1, round(min_h * scale)))
+        work = info.work
+        x, y, w, h = clamp_window_rect(
+            bounds,
+            (work.left, work.top, work.right, work.bottom),
+            min_size=scaled_min,
+            intersects=intersects,
+        )
+        return bool(user.SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE))
+    except Exception as exc:
+        core.log_error("восстановление положения окна", exc)
+        return False
 
 
 def restore_if_minimized(window):
@@ -217,8 +321,23 @@ def install(window, api):
         user.SetWindowLongW(hwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW)
         if not user.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_KEEP_BOUNDS):
             raise ct.WinError(ct.get_last_error())
+        saved = api._get_saved_window_bounds()
+        if saved:
+            apply_window_bounds(window, saved)
+
+    def on_shown():
+        saved = api._get_saved_window_bounds()
+        if saved and saved.get("maximized"):
+            try:
+                window.maximize()
+            except Exception:
+                pass
+        api._capture_window_bounds()
 
     window.events.before_show += before_show
+    window.events.shown += on_shown
+    window.events.moved += api._capture_window_bounds
+    window.events.resized += api._capture_window_bounds
     window.events.maximized += api._sync_window_state
     window.events.restored += api._sync_window_state
     window.events.loaded += api._sync_window_state

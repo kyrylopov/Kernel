@@ -72,26 +72,26 @@ const palette = "Основные цвета|Palette",
   effects = "Свечение и тени|Glow and shadows",
   backdrop = "Фоновое изображение|Wallpaper";
 const colors = {
-  bg: ["Основной фон|Canvas", "#101116", "#f4f5f8"],
-  panel: ["Панели|Panels", "#14161c", "#ffffff"],
-  card: ["Карточки|Cards", "#171a22", "#ffffff"],
-  input: ["Поля ввода|Input fields", "#11141b", "#eef0f5"],
-  menu: ["Меню и окна|Menus and dialogs", "#1b1e27", "#ffffff"],
-  button: ["Кнопки|Buttons", "#1b1e27", "#ffffff"],
-  hover: ["При наведении|Hover", "#292d38", "#e9ebf2"],
-  pressed: ["При нажатии|Pressed", "#332d4b", "#dad5f4"],
-  active: ["Выбранные элементы|Selected", "#302d49", "#e8e3ff"],
-  disabled: ["Недоступные кнопки|Disabled buttons", "#222630", "#e2e4eb"],
-  text: ["Основной текст|Primary text", "#f2f3f6", "#252936"],
-  muted: ["Второстепенный текст|Secondary text", "#9097a6", "#6d7482"],
-  icon: ["Иконки|Icons", "#aab0bd", "#5d6472"],
-  line: ["Контуры|Borders", "#2a2e39", "#d8dce6"],
-  accent: ["Акцент|Accent", "#8b7bff", "#6858cf"],
-  scroll: ["Полоса прокрутки|Scrollbar", "#525868", "#aab0bf"],
-  tip: ["Подсказки|Tooltips", "#222630", "#ffffff"],
-  success: ["Подключение|Connected", "#63d5a5"],
-  danger: ["Ошибка|Error", "#ff777e"],
-  selection: ["Выделение текста|Text selection", "#61589e"],
+  bg: ["Основной фон|Canvas", "#141415", "#f3f1ec"],
+  panel: ["Панели|Panels", "#0f0f10", "#eae7e1"],
+  card: ["Карточки|Cards", "#19191b", "#fdfbf7"],
+  input: ["Поля ввода|Input fields", "#19191b", "#efede8"],
+  menu: ["Меню и окна|Menus and dialogs", "#1e1e20", "#fdfbf7"],
+  button: ["Кнопки|Buttons", "#232325", "#fdfbf7"],
+  hover: ["При наведении|Hover", "#2b2b2e", "#efede8"],
+  pressed: ["При нажатии|Pressed", "#333336", "#e2ded4"],
+  active: ["Выбранные элементы|Selected", "#2b2b2e", "#e7e4dc"],
+  disabled: ["Недоступные кнопки|Disabled buttons", "#1d1d1f", "#e2ded4"],
+  text: ["Основной текст|Primary text", "#ededed", "#24221e"],
+  muted: ["Второстепенный текст|Secondary text", "#a1a1a6", "#5c5850"],
+  icon: ["Иконки|Icons", "#a1a1a6", "#5c5850"],
+  line: ["Контуры|Borders", "#28282a", "#ddd8cf"],
+  accent: ["Акцент|Accent", "#d15a3e", "#b44a2e"],
+  scroll: ["Полоса прокрутки|Scrollbar", "#4a4a4e", "#a8a29a"],
+  tip: ["Подсказки|Tooltips", "#232325", "#24221e"],
+  success: ["Подключение|Connected", "#4cc38a", "#16a34a"],
+  danger: ["Ошибка|Error", "#e5484d", "#dc2626"],
+  selection: ["Выделение текста|Text selection", "#7a3a28", "#f0c9bb"],
 };
 for (const [key, [label, dark, light]] of Object.entries(colors))
   define(palette, key, label, "color", [dark, light || dark]);
@@ -111,20 +111,20 @@ define(geometry, "glassMode", "Эффект стекла|Glass effect", "choice"
 range(geometry, "glass", "Размытие подложки, px|Backdrop blur, px", 0, 0, 32);
 define(effects, "glowMode", "Верхнее свечение|Top glow", "choice", "on");
 define(effects, "glowColor", "Цвет свечения|Glow color", "color", [
-  "#1d1b32",
-  "#e6e2ff",
+  "#141415",
+  "#f3f1ec",
 ]);
 define(effects, "shadow", "Цвет тени|Shadow color", "color", [
   "#00000066",
   "#28304733",
 ]);
 define(effects, "gradA", "Начало градиента|Gradient start", "color", [
-  "#9a8cff",
-  "#9a8cff",
+  "#d15a3e",
+  "#b44a2e",
 ]);
 define(effects, "gradB", "Конец градиента|Gradient end", "color", [
-  "#5d6ef4",
-  "#5d6ef4",
+  "#d15a3e",
+  "#b44a2e",
 ]);
 for (const [key, label, val, max, min = 0] of [
   ["glowPower", "Интенсивность свечения, %|Glow strength, %", 100, 100],
@@ -165,8 +165,8 @@ define(backdrop, "tint", "Цветовой слой|Color overlay", "color", [
 define(backdrop, "area", "Область применения|Wallpaper area", "choice", "main");
 define(effects, "shadowMode", "Тени|Shadows", "choice", "on");
 define(palette, "focus", "Контур при фокусе|Focus border", "color", [
-  "#8276db",
-  "#6858cf",
+  "#d15a3e",
+  "#b44a2e",
 ]);
 define(backdrop, "wallImage", "Изображение|Image", "choice", "off");
 define(geometry, "frost", "Стеклянный эффект|Glass effect", "choice", "off");

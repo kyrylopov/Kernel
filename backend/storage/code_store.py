@@ -13,9 +13,13 @@ from pathlib import Path
 
 from backend import core
 from backend.services.code.project_fs import ProjectFS, checked_bytes, checked_stat, exact_child, relative_name
+from backend.storage.code_archives import inspect_archive, remove_archive
+from backend.storage.code_privacy import protect_history, restore_history
 
 MAX_TASK_FILE_BYTES = 48 * 1024**2
 MAX_JSON_FILE_BYTES = MAX_TASK_FILE_BYTES
+# The logical task size limit stays unchanged. Allow for Base64 and DPAPI overhead on disk.
+MAX_STORED_TASK_BYTES = 4 * ((MAX_TASK_FILE_BYTES + 2) // 3) + 64 * 1024
 # Shared by all windows and by the commit phase of file operations. Never wait for
 # a user decision, the model or an external command while holding this lock.
 PROFILE_LOCK = threading.RLock()
@@ -50,14 +54,15 @@ def _atomic_write(path, data):
         temp.unlink(missing_ok=True)
 
 
-def _read_json(path, default=None):
+def _read_json(path, default=None, *, limit=MAX_JSON_FILE_BYTES):
     try:
-        data = json.loads(checked_bytes(path, MAX_JSON_FILE_BYTES).decode("utf-8"))
+        raw = checked_bytes(path, limit)
+        data = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return default
     except ValueError as exc:
         raise ValueError(f"Файл {path.name} повреждён или слишком велик.") from exc
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or (len(raw) > MAX_JSON_FILE_BYTES and "protected_history" not in data):
         raise ValueError(f"Некорректный формат {path.name}.")
     return data
 
@@ -71,6 +76,15 @@ def _write_json(path, value, limit=MAX_JSON_FILE_BYTES):
     _atomic_write(path, raw)
 
 
+def _write_task(path, task):
+    # Protect before the first write, including writes to a temporary file.
+    _write_json(path, protect_history(task, MAX_TASK_FILE_BYTES), MAX_STORED_TASK_BYTES)
+
+
+class ProjectReplaced(PermissionError):
+    """A different folder now stands at the path of a known project."""
+
+
 class CodeStore:
     def __init__(self):
         profile = Path(core.data_dir())
@@ -82,6 +96,7 @@ class CodeStore:
         self.projects_file = self.root / "projects.json"
         self.settings_file = self.root / "settings.json"
         self.backups_dir = self.root / "backups"
+        self._archive_request = None
 
     def _path(self, *parts):
         if not os.path.samestat(checked_stat(self.root), self._root_info):
@@ -172,7 +187,8 @@ class CodeStore:
                 raise PermissionError("Папка проекта заменена. Выберите проект заново.")
         return project
 
-    def add_project(self, path, analysis=None):
+    def add_project(self, path, analysis=None, accepted=None):
+        """Register a project. `accepted` is the identity of a replaced folder the user agreed to open."""
         fs = ProjectFS(path)
         root = str(fs.root)
         pid = _project_id(root)
@@ -182,14 +198,17 @@ class CodeStore:
             project = next((p for p in data["projects"] if p["id"] == pid), None)
             marker = self._path("projects", pid, "identity.json")
             identity = {"path": os.path.normcase(root), "identity": fs.identity}
-            if _read_json(marker, identity) != identity or (project and project.get("identity") != fs.identity):
-                raise PermissionError("Путь уже связан с другой папкой проекта.")
-            if not marker.exists():
+            known = (_read_json(marker, identity) == identity
+                     and (not project or project.get("identity") == fs.identity))
+            if not known and accepted != fs.identity:
+                raise ProjectReplaced("Путь уже связан с другой папкой проекта.")
+            if not known or not marker.exists():
                 _write_json(marker, identity)
             if project is None:
                 project = {"id": pid, "name": fs.root.name, "path": root,
-                           "identity": fs.identity, "last_task_id": None, "analysis": {}}
+                           "last_task_id": None, "analysis": {}}
                 data["projects"].append(project)
+            project["identity"] = fs.identity
             project["opened_at"] = time.time()
             if analysis is not None:
                 project["analysis"] = {key: value for key, value in analysis.items() if key != "readme"}
@@ -238,7 +257,7 @@ class CodeStore:
             path = self.task_path(project_id, task["id"])
             if path.exists():
                 raise FileExistsError("Идентификатор задачи уже используется.")
-            _write_json(path, task, MAX_TASK_FILE_BYTES)
+            _write_task(path, task)
             try:
                 self.update_project(project_id, last_task_id=task["id"])
             except Exception:
@@ -246,13 +265,20 @@ class CodeStore:
                 raise
             return task
 
-    def list_tasks(self, project_id):
+    def list_tasks(self, project_id, damaged=None):
+        """Task summaries. Unreadable files stay where they are and are reported in `damaged`."""
         with PROFILE_LOCK:
             result = []
             folder = self.tasks_dir(project_id)
             if folder.exists():
                 for path in folder.glob("*.json"):
-                    task = self.get_task(project_id, path.stem)
+                    try:
+                        task = self.get_task(project_id, path.stem)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        core.log_error("read Kernel Code task", type(exc).__name__)
+                        if damaged is not None:
+                            damaged.append(str(path))
+                        continue
                     if task is None:
                         continue
                     result.append({"id": task["id"], "title": task["title"],
@@ -265,8 +291,7 @@ class CodeStore:
 
     def count_tasks(self, project_id):
         with PROFILE_LOCK:
-            return sum(1 for path in self.tasks_dir(project_id).glob("*.json")
-                       if self.task_path(project_id, path.stem).is_file())
+            return sum(1 for path in self.tasks_dir(project_id).glob("*.json") if path.is_file())
 
     @staticmethod
     def _check_task(task, project_id, task_id):
@@ -292,8 +317,12 @@ class CodeStore:
 
     def get_task(self, project_id, task_id):
         with PROFILE_LOCK:
-            task = _read_json(self.task_path(project_id, task_id))
-            return self._check_task(task, project_id, task_id) if task is not None else None
+            stored = _read_json(self.task_path(project_id, task_id), limit=MAX_STORED_TASK_BYTES)
+            if stored is None:
+                return None
+            if stored.get("project_id") != project_id or stored.get("id") != task_id:
+                raise ValueError("Повреждён файл задачи или он принадлежит другому проекту.")
+            return self._check_task(restore_history(stored, MAX_JSON_FILE_BYTES), project_id, task_id)
 
     def save_task(self, task):
         with PROFILE_LOCK:
@@ -305,8 +334,20 @@ class CodeStore:
             if current.get("revision", 0) != task.get("revision", 0):
                 raise RuntimeError("Задача изменилась в другом окне. Обновите данные.")
             saved = dict(task, updated=time.time(), revision=task.get("revision", 0) + 1)
-            _write_json(self.task_path(pid, tid), saved, MAX_TASK_FILE_BYTES)
+            _write_task(self.task_path(pid, tid), saved)
             task.update(saved)
+
+    def clear_history(self, project_id, task_id):
+        """Forget the conversation and automatic title, preserving the recovery journal."""
+        with PROFILE_LOCK:
+            if not self.get_project(project_id):
+                raise ValueError("Проект не открыт.")
+            task = self.get_task(project_id, task_id)
+            if not task:
+                raise ValueError("Задача не найдена в этом проекте.")
+            task.update(title="Новая задача", messages=[])
+            self.save_task(task)
+            return task
 
     def delete_task(self, project_id, task_id):
         with PROFILE_LOCK:
@@ -334,9 +375,92 @@ class CodeStore:
                 raise
             return True
 
+    def _archive_scope(self, pid):
+        project = self.get_project(pid)
+        if not project or self.load_projects()["active_project_id"] != pid:
+            raise ValueError("Выберите проект перед очисткой архивов.")
+        return pid, project["identity"], project["opened_at"]
+
+    def preview_archives(self, project_id, task_id=None):
+        """One short-lived consent request per window, scoped to a fixed set of deleted tasks."""
+        with PROFILE_LOCK:
+            self._archive_request = None
+            scope = self._archive_scope(project_id)
+        if task_id is not None:
+            keys = [self.task_backup_dir(project_id, task_id).name]
+        else:
+            root = self._path("backups")
+            keys = sorted(os.listdir(root)) if root.exists() else []
+        versions = {}
+        total = skipped = entries_count = 0
+        for key in keys:
+            if not re.fullmatch(r"[a-f0-9]{24}", key):
+                continue
+            try:
+                journal = _read_json(self._path("backups", key, "journal.json"))
+                if not journal or journal.get("project_id") != project_id:
+                    continue  # Working snapshots and archives of other projects.
+                if task_id is not None and journal.get("id") != task_id:
+                    raise ValueError
+                version, size, entries = inspect_archive(self, project_id, key, journal)
+                if entries_count + len(entries) > 100_000:
+                    raise ValueError
+                entries_count += len(entries)
+                versions[journal["id"]] = version
+                total += size
+            except (OSError, ValueError, RuntimeError):
+                # Unknown, corrupt or redirected objects are never cleanup targets.
+                skipped += 1
+        token = None
+        if versions:
+            with PROFILE_LOCK:
+                if scope != self._archive_scope(project_id):
+                    raise RuntimeError("Выбранный проект изменился.")
+                token = uuid.uuid4().hex
+                self._archive_request = token, scope, time.monotonic() + 300, versions
+        return {"count": len(versions), "bytes": total, "request_id": token, "skipped": skipped}
+
+    def purge_archives(self, project_id, request_id, approved):
+        with PROFILE_LOCK:
+            pending = self._archive_request
+            if pending is None or request_id != pending[0]:
+                raise PermissionError("Нет действующего запроса на очистку.")
+            self._archive_request = None
+            _, scope, expires, versions = pending
+            if type(approved) is not bool or project_id != scope[0]:
+                raise PermissionError("Неверное подтверждение очистки.")
+            if not approved:
+                return 0
+            if time.monotonic() > expires or scope != self._archive_scope(project_id):
+                raise PermissionError("Подтвердите очистку архивов заново.")
+        # Verify all copies before deleting any. Do not hold the shared profile
+        # lock while reading, decrypting and hashing potentially large snapshots.
+        plans = {}
+        try:
+            for tid, expected in versions.items():
+                key = self.task_backup_dir(project_id, tid).name
+                journal = _read_json(self._path("backups", key, "journal.json"), {})
+                version, _, entries = inspect_archive(self, project_id, key, journal, verify=True)
+                if version != expected:
+                    raise ValueError
+                plans[tid] = entries
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RuntimeError("Архивы изменены или повреждены. Очистка отменена.") from exc
+        with PROFILE_LOCK:
+            if scope != self._archive_scope(project_id):
+                raise PermissionError("Выбранный проект изменился.")
+            try:
+                for tid, entries in plans.items():
+                    remove_archive(self, project_id, tid, entries)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError("Очистка прервана. Часть архивов могла остаться на диске.") from exc
+        return len(plans)
+
     def append_message(self, task, role, text="", action=None, duration=None, extra=None,
-                       files=None, images=None, image_names=None):
+                       files=None, images=None, image_names=None, context_scope=None):
         entry = {"id": uuid.uuid4().hex, "role": role, "text": str(text or ""), "ts": time.time()}
+        if context_scope is not None:
+            entry["context_scope"] = context_scope
         if action is not None:
             entry["action"] = action
         if duration is not None:

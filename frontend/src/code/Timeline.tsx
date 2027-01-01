@@ -1,12 +1,12 @@
 import { useLayoutEffect, useRef } from "react";
 import { Button } from "../Button";
 import { ChatMessage, type MessageActions } from "../ChatMessage";
-import { lang, trb } from "../i18n";
+import { lang, tr, trb } from "../i18n";
 import type { Action, Approval, Context } from "./codeApi";
 import { CodeWelcome } from "./CodeComposer";
 import type { CodeSession } from "./codeStore";
 import { Copy, Modal } from "./controls";
-import { duration, t } from "./helpers";
+import { duration, durationWords, t } from "./helpers";
 
 export function DiffView({ value }: { value: string }) {
   return (
@@ -37,7 +37,7 @@ export function DiffView({ value }: { value: string }) {
   );
 }
 
-function ActionCard({ action: a, times }: { action: Action; times: boolean }) {
+function ActionCard({ action: a }: { action: Action }) {
   const state =
     a.status === "running"
       ? t("Выполняется", "Running")
@@ -57,7 +57,7 @@ function ActionCard({ action: a, times }: { action: Action; times: boolean }) {
         </span>
         <small>
           {state}
-          {times && a.duration != null ? " · " + duration(a.duration) : ""}
+          {a.duration != null ? " · " + duration(a.duration) : ""}
         </small>
       </summary>
       {a.args && <pre>{JSON.stringify(a.args, null, 2)}</pre>}
@@ -79,6 +79,9 @@ export function ContextMeter({
   const format = new Intl.NumberFormat(lang === "en" ? "en-US" : "ru-RU", {
     maximumFractionDigits: 1,
   }).format;
+  /* No meter until the model has answered with usage counters — before the
+     conversation starts there is nothing to show but an empty circle. */
+  if (!(c?.used != null && Number.isFinite(c.used) && c.used > 0)) return null;
   let pct = 0;
   let label = t("Контекст", "Context");
   let detail = t(
@@ -162,7 +165,6 @@ export function TaskTimeline({
   const follow = useRef(true);
   const entries = s.task?.messages || [];
   const run = s.run?.task === s.task ? s.run : null;
-  const times = s.settings.ui?.timings !== false;
   useLayoutEffect(() => {
     follow.current = true;
   }, [s.owner]);
@@ -188,18 +190,33 @@ export function TaskTimeline({
         <div className="messages">
           {entries.map((m, i) => {
             const key = m.action?.id || m.id || i;
-            if (m.action)
-              return <ActionCard key={key} action={m.action} times={times} />;
-            if (m.role === "status" || m.role === "action")
+            if (m.action) return <ActionCard key={key} action={m.action} />;
+            if (m.role === "status" || m.role === "action") {
+              const label = (m.text || "").trim().replace(/\.+$/, "").toLowerCase();
+              const hidden = new Set(["", "работа завершена", "завершено", "completed"]);
+              const showText = !hidden.has(label);
+              const showDuration = m.duration != null;
+              const showSpeed = m.speed != null && m.speed > 0;
+              const showApproval = !!m.approval;
+              if (!showText && !showDuration && !showSpeed && !showApproval)
+                return null;
               return (
                 <div key={key} className="answer-info kc-status">
-                  <span>{trb(m.text)}</span>
-                  {times && m.duration != null && (
+                  {showText && <span>{trb(m.text)}</span>}
+                  {m.duration != null && (
+                    <span>{durationWords(m.duration)}</span>
+                  )}
+                  {m.speed != null && m.speed > 0 && (
                     <span>
-                      {t("Работа ", "Active ") + duration(m.duration)}
+                      {tr("{n} ток/с", {
+                        n: m.speed.toLocaleString(
+                          lang === "en" ? "en-US" : "ru-RU",
+                          { maximumFractionDigits: m.speed >= 100 ? 0 : 1 },
+                        ),
+                      })}
                     </span>
                   )}
-                  {times && !!m.approval && (
+                  {!!m.approval && (
                     <span>
                       {t("Ожидание решения ", "Approval wait ") +
                         duration(m.approval)}
@@ -207,6 +224,7 @@ export function TaskTimeline({
                   )}
                 </div>
               );
+            }
             return (
               <ChatMessage
                 key={key}
@@ -271,6 +289,14 @@ export function ApprovalDialog({
           </details>
         )}
       </div>
+      {["manual", "command", "verify", "launch"].includes(r.kind) && (
+        <p className="kc-isolation">
+          {t(
+            "Windows AppContainer без сетевых разрешений. Команда выполняется во временной копии. Изменения копии не переносятся в проект.",
+            "Windows AppContainer has no network permissions. The command runs in a temporary copy. Its changes are discarded.",
+          )}
+        </p>
+      )}
       <p>
         {t("Отказ через ", "Denied in ")}
         {seconds}

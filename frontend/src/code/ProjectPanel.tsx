@@ -157,7 +157,7 @@ function Changes({ s, rev }: { s: CodeSession; rev: number }) {
         <Button
           id="codeRevert"
           className="set-button"
-          disabled={!current || current.reverted || s.blocked || !!s.run}
+          disabled={!current || current.reverted || s.readOnly || s.blocked || !!s.run}
           onClick={() => s.revert(id)}
         >
           {needsRecovery(current)
@@ -166,6 +166,11 @@ function Changes({ s, rev }: { s: CodeSession; rev: number }) {
               ? t("Изменение отменено", "Reverted")
               : t("Отменить изменение", "Revert change")}
         </Button>
+        {s.readOnly && current && !current.reverted && (
+          <small>
+            {t("Только чтение. Включите правки для отката.", "Read-only. Enable edits to revert a change.")}
+          </small>
+        )}
       </>
     );
   }

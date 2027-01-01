@@ -1,4 +1,4 @@
-"""Noninteractive, bounded project processes. Commands run with the user's OS rights."""
+"""Noninteractive AppContainer processes on disposable project copies."""
 from __future__ import annotations
 
 import os
@@ -11,9 +11,10 @@ from dataclasses import dataclass, field
 
 from .launch import Plan, powershell
 from .protocol import clean
+from .confidential import ConfidentialStream
+from .sandbox import start_isolated
+from .win_container import Process
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-CREATE_SUSPENDED = 0x4
 MAX_STORED_OUTPUT = 256 * 1024
 MAX_LINE_BYTES = 64 * 1024
 MAX_COMMANDS = 50
@@ -78,15 +79,6 @@ def shell_plan(root, command, timeout=240):
     return Plan.create(root, "PowerShell", argv, timeout=timeout)
 
 
-def _environment():
-    keys = {"windir", "systemroot", "path", "pathext", "temp", "tmp", "userprofile", "comspec",
-            "localappdata", "appdata", "programfiles", "programfiles(x86)", "programdata",
-            "homedrive", "homepath", "home", "lang", "systemdrive"}
-    env = {k: v for k, v in os.environ.items() if k.lower() in keys}
-    env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", TERM="dumb")
-    return env
-
-
 class _WindowsJob:
     """Keep the entire process tree under one non-inheritable Windows job handle."""
 
@@ -110,7 +102,9 @@ class _WindowsJob:
             raise ctypes.WinError(ctypes.get_last_error())
         self.handle = wintypes.HANDLE(handle)
         limits = Limits()
-        limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limits.flags = 0x2000 | 0x8 | 0x200  # kill on close, active process and job memory limits
+        limits.active_process_limit = 16
+        limits.memory_limits[1] = 1024**3
         if not self.api.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             error = ctypes.get_last_error()
             self.api.CloseHandle(self.handle)
@@ -123,36 +117,7 @@ class _WindowsJob:
         api = self.api
         if not api.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(process._handle))):
             raise ctypes.WinError(ctypes.get_last_error())
-        # Popen closes the primary thread handle. Reopen it while the program
-        # is suspended so it cannot start an untracked child before assignment.
-        class ThreadInfo(ctypes.Structure):
-            _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD),
-                        ("thread_id", wintypes.DWORD), ("pid", wintypes.DWORD),
-                        ("priority", wintypes.LONG), ("delta", wintypes.LONG),
-                        ("flags", wintypes.DWORD)]
-
-        api.CreateToolhelp32Snapshot.restype = api.OpenThread.restype = wintypes.HANDLE
-        snapshot = wintypes.HANDLE(api.CreateToolhelp32Snapshot(4, 0))  # TH32CS_SNAPTHREAD
-        if snapshot.value == wintypes.HANDLE(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            info = ThreadInfo(ctypes.sizeof(ThreadInfo))
-            found = api.Thread32First(snapshot, ctypes.byref(info))
-            while found:
-                if info.pid == process.pid:
-                    thread = wintypes.HANDLE(api.OpenThread(0x802, False, info.thread_id))
-                    if not thread:
-                        raise ctypes.WinError(ctypes.get_last_error())
-                    try:
-                        if api.GetProcessIdOfThread(thread) != process.pid or api.ResumeThread(thread) != 1:
-                            raise OSError("Не удалось запустить процесс в группе Windows.")
-                        return
-                    finally:
-                        api.CloseHandle(thread)
-                found = api.Thread32Next(snapshot, ctypes.byref(info))
-            raise OSError("Не найден начальный поток процесса.")
-        finally:
-            api.CloseHandle(snapshot)
+        process.resume()
 
     def close(self):
         import ctypes
@@ -183,7 +148,7 @@ class _WindowsJob:
 @dataclass
 class Entry:
     owner: dict
-    process: subprocess.Popen
+    process: Process
     plan: Plan
     label: str
     job: _WindowsJob | None = None
@@ -222,7 +187,7 @@ class Entry:
         return {**self.owner, "command_id": self.command_id, "code": self.code,
                 "cancelled": self.cancelled, "timed_out": self.timed_out,
                 "duration": self.duration if self.duration is not None else round(time.monotonic()-self.started, 3),
-                "read_error": self.read_error}
+                "read_error": self.read_error, "cleanup_error": self.cleanup_error}
 
     def result(self):
         ok = (self.ready.is_set() and self.code == 0 and not self.cancelled
@@ -237,16 +202,12 @@ def _finish_tree(entry):
         if entry.job:
             entry.cleanup_error = not entry.job.close()
             entry.job = None
-        elif os.name != "nt":
-            import signal
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                entry.cleanup_error = True
+        # A terminated job can already report zero active members before the
+        # process handle is signalled. Avoid a second concurrent termination.
         try:
-            if process.poll() is None:
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
         except (OSError, subprocess.TimeoutExpired):
@@ -263,7 +224,9 @@ class TerminalManager:
         self.closed = False
 
     def start(self, run, plan, label=None):
-        if plan.root != run.root or plan.html or not plan.argv:
+        if run.read_only:
+            raise PermissionError("Проект открыт только для чтения. Запуск команд отключён.")
+        if plan.root != run.root or plan.root_identity != run.project_identity or plan.html or not plan.argv:
             raise PermissionError("Некорректный план запуска.")
         plan.verify()
         with self.lock:
@@ -283,27 +246,25 @@ class TerminalManager:
                 if entry.ready.is_set():
                     self.entries.pop(key)
             label = clean(label or plan.display())
-            job = _WindowsJob() if os.name == "nt" else None
+            if os.name != "nt":
+                raise PermissionError("Терминал требует Windows AppContainer.")
+            job = _WindowsJob()
             process = None
             try:
-                process = subprocess.Popen(
-                    plan.command(), cwd=plan.root, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_environment(),
-                    creationflags=NO_WINDOW | CREATE_SUSPENDED if job else 0,
-                    start_new_session=not job,
-                )
+                process = start_isolated(run, plan)
                 entry = Entry(run.owner(), process, plan, label, job)
-                if job:
-                    run.check()
-                    job.attach(process)
-            except Exception:
-                if job:
-                    job.close()
+                run.check()
+                job.attach(process)
+            except BaseException:
+                job.close()
                 if process is not None:
-                    process.kill()
-                    process.wait(timeout=3)
-                    process.stdout.close()
-                    process.stderr.close()
+                    try:
+                        process.kill()
+                        process.wait(timeout=3)
+                    finally:
+                        process.stdout.close()
+                        process.stderr.close()
+                        process.close()
                 raise
             self.entries[entry.command_id] = entry
         readers = []
@@ -331,9 +292,11 @@ class TerminalManager:
                 sent = 0
                 next_reset = time.monotonic() + 1
                 suppressed = False
+                guard = ConfidentialStream()
                 while raw := stream.readline(MAX_LINE_BYTES):
-                    text = clean(_decode(raw).rstrip("\r\n"))
-                    if len(raw) >= MAX_LINE_BYTES and not raw.endswith(b"\n"):
+                    partial = len(raw) >= MAX_LINE_BYTES and not raw.endswith(b"\n")
+                    text = guard.consume(_decode(raw).rstrip("\r\n"), truncated=partial)
+                    if partial:
                         text += " [… строка обрезана]"
                     if not entry.append(name, text):
                         break
@@ -352,7 +315,7 @@ class TerminalManager:
 
     def _wait(self, entry, readers):
         try:
-            entry.code = entry.process.wait(timeout=entry.plan.timeout)
+            entry.code = entry.process.wait(timeout=entry.plan.timeout or 1800)
         except subprocess.TimeoutExpired:
             entry.timed_out = True
         except Exception:
@@ -368,6 +331,11 @@ class TerminalManager:
             reader.join(timeout=5)
             if reader.is_alive():
                 entry.read_error = True
+        with entry.lock:
+            try:
+                entry.process.close()
+            except OSError:
+                entry.cleanup_error = entry.read_error = True
         entry.duration = round(time.monotonic() - entry.started, 3)
         entry.ready.set()
         self.emit("code_terminal_done", entry.status())

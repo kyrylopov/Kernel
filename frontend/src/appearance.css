@@ -104,7 +104,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ap-param,
 .ap-editor {
   display: grid;
   gap: 12px;
@@ -137,8 +136,7 @@
   width: min(190px, 100%);
   margin: 0;
 }
-.ap-swatch,
-.ap-old {
+.ap-swatch {
   width: 34px;
   height: 30px;
   border: 1px solid var(--st-line);
@@ -251,13 +249,14 @@ body[data-wallpaper-area="window"] .main.appearance-layered {
 }
 .ap-route:hover {
   background: var(--st-hover);
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--text) 18%, transparent);
 }
 .ap-route-icon {
+  border: 1px solid var(--st-line);
   border-radius: 8px;
   padding: 8px;
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
-  color: var(--accent2);
+  background: var(--st-inset);
+  color: var(--st-sub);
   min-width: 34px;
   text-align: center;
 }
@@ -360,25 +359,6 @@ body[data-wallpaper-area="window"] .main.appearance-layered {
 }
 .ap-card .ap-position {
   grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
-}
-.ap-upload {
-  height: 68px;
-  width: 100%;
-  border-style: dashed;
-}
-.ap-chat-preview .composer {
-  width: 100%;
-  margin: 0;
-}
-.ap-chat-preview .composer textarea {
-  min-width: 0;
-  flex: 1;
-}
-.ap-chat-preview .message-file {
-  width: 100%;
-}
-.ap-chat-preview .composer button {
-  cursor: default;
 }
 
 #settings-appearance {
@@ -664,7 +644,6 @@ html:lang(ru) .studio-actions [aria-pressed] {
   background: color-mix(in srgb, var(--panel) 30%, transparent);
 }
 .ap-wall-side b,
-.mini-user,
 .mini-input {
   background: var(--st-card);
   border: 1px solid var(--st-line);
@@ -691,21 +670,9 @@ html:lang(ru) .studio-actions [aria-pressed] {
     var(--st-line) 27% 32%
   );
 }
-.mini-user,
-.mini-reply,
 .mini-input {
   position: absolute;
   padding: 1.5% 3%;
-}
-.mini-user {
-  top: 26%;
-  right: 5%;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--accent) 23%, var(--panel));
-}
-.mini-reply {
-  top: 43%;
-  left: 25%;
 }
 .mini-input {
   left: 32%;
@@ -817,11 +784,11 @@ button:focus-visible {
   flex: none;
 }
 .ap-route-icon svg {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
 }

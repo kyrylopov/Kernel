@@ -77,16 +77,21 @@ class KernelAPI(CodeAPIMixin, Developer, Window, Catalog, ChatService, ChatRepos
         self._close_approved_once = False
         self._close_confirmation_pending = False
         self._wallpaper_session = appearance_store.start_wallpaper_session()
+        core.LOAD_PROBLEMS.clear()
         self.settings = core.load_settings()
         self._developer_settings_path = Path(core.data_dir()) / "developer_settings.json"
         self.developer_settings = self._load_developer_settings()
         self.chats = core.load_chats()
         self.chat_load_error = core._CHAT_LOAD_FAILED
+        self.load_problems = list(core.LOAD_PROBLEMS)
         self.models = self._load_catalog()
         self._tasks = {}
         self._task_chats = {}
         self._task_responses = {}
+        self._chat_thread = None
         self._lock = threading.RLock()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self._pull_active = False
         self._pull_model_id = None
         self._pull_cancel = threading.Event()
@@ -94,6 +99,8 @@ class KernelAPI(CodeAPIMixin, Developer, Window, Catalog, ChatService, ChatRepos
         self._voice_installing = False
         self._tts_installing = False
         self._ollama_install_task = None
+        self._ollama_update_task = None
+        self._ollama_release = None
         self._metrics_lock = threading.Lock()
         self._cpu_sample = None
         self._gpu_metrics = {}

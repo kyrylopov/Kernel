@@ -1,6 +1,6 @@
 import { required } from "./dom";
 import type { Dialogs, TipOptions } from "./uiTypes";
-import type { Result } from "./chatApi";
+import type { OllamaUpdate, Result } from "./chatApi";
 type Task = {
   id: string;
   state: "run" | "done" | "error" | "cancelled";
@@ -20,12 +20,14 @@ import { api } from "./chatApi";
 import { $ } from "./dom";
 export function createInstallations({
   ICON_X,
+  formatBytes,
   renderModels,
   setTip,
   toast,
   uiConfirm,
 }: Dialogs & {
   ICON_X: string;
+  formatBytes(n: number): string;
   renderModels(): void;
   setTip(el: HTMLElement, text: string, opts?: TipOptions): void;
 }) {
@@ -360,16 +362,21 @@ export function createInstallations({
       cancelText: tr("Не сейчас"),
     });
   }
-  async function installOllamaFlow(skipAsk = false) {
-    if (!skipAsk) {
-      const ok = await confirmInstall(
-        tr("Установить Ollama?"),
+  async function installOllamaFlow(forModel = false) {
+    const ok = await confirmInstall(
+      forModel ? tr("Сначала нужна Ollama") : tr("Установить Ollama?"),
+      (forModel
+        ? tr("Чтобы скачивать модели, нужна Ollama, но она ещё не установлена.")
+        : tr(
+            "Ollama — это программа, которая запускает нейросети на вашем компьютере; без неё чат не работает.",
+          )) +
+        " " +
         tr(
-          "Ollama — это программа, которая запускает нейросети на вашем компьютере; без неё чат не работает. Будет скачана официальная автономная версия (только консольный сервер, без окна и значка в трее) и запущена скрыто. Это может занять несколько минут.",
+          "Будет скачана официальная автономная версия, около 1,8 ГБ (только консольный сервер, без окна и значка в трее), и запущена скрыто. Это может занять несколько минут. Если на компьютере уже есть обычная Ollama, её значок возле часов будет закрыт, а ярлык автозапуска удалён.",
         ),
-      );
-      if (!ok) return false;
-    }
+      forModel ? tr("Установить Ollama") : undefined,
+    );
+    if (!ok) return false;
     taskSet("ollama", {
       title: () => tr("Скачиваю Ollama…"),
       doneTitle: () => tr("Ollama установлена"),
@@ -378,33 +385,79 @@ export function createInstallations({
     });
     return requestInstallation("ollama", () => api().install_ollama());
   }
+  /* the model that needs a newer Ollama: its download starts again after the update */
+  let waitingModel: string | null = null;
+  async function updateOllamaFlow(
+    update: OllamaUpdate,
+    model: string | null = null,
+  ) {
+    const ok = await uiConfirm({
+      title: tr("Обновить Ollama?"),
+      message: [
+        tr(
+          "Доступна версия {latest}, установлена {version}. Размер загрузки: {size}. Установка начнётся, когда завершатся текущие задачи.",
+          {
+            latest: update.latest,
+            version: update.version || "—",
+            size: update.size ? formatBytes(update.size) : "—",
+          },
+        ),
+        !update.managed &&
+          tr(
+            "Эта Ollama установлена отдельно, не через Kernel AI: она будет остановлена и обновлена официальным установщиком.",
+          ),
+        model &&
+          tr("После обновления загрузка модели {name} начнётся снова.", {
+            name: modelName(model),
+          }),
+      ]
+        .filter(Boolean)
+        .join(" "),
+      confirmText: tr("Обновить Ollama"),
+      cancelText: tr("Не сейчас"),
+      focusCancel: true,
+    });
+    if (!ok) return false;
+    waitingModel = model;
+    taskSet("ollama", {
+      title: () => tr("Скачиваю обновление Ollama…"),
+      doneTitle: () => tr("Ollama обновлена"),
+      progress: null,
+      state: "run",
+    });
+    return requestInstallation("ollama", () =>
+      api().update_ollama(update.latest),
+    );
+  }
+  function resumeModelPull(updated: boolean) {
+    const id = waitingModel;
+    waitingModel = null;
+    if (updated && id && !state.modelPullId) void startModelPull(id);
+  }
+  const modelName = (id: string) =>
+    state.models.find((x) => x.id === id)?.name ?? id;
   async function pullModelFlow(id: string) {
     if (state.modelPullId) {
       toast(tr("Загрузка другой модели уже выполняется."));
       return;
     }
-    const m = state.models.find((x) => x.id === id);
-    const name = m ? m.name : id;
     if (!state.bootstrap?.ollama.installed) {
-      const go = await confirmInstall(
-        tr("Сначала нужна Ollama"),
-        tr(
-          "Чтобы скачивать модели, нужна Ollama, но она ещё не установлена. Установить Ollama сейчас?",
-        ),
-        tr("Установить Ollama"),
-      );
-      if (go) await installOllamaFlow(true);
+      await installOllamaFlow(true);
       return;
     }
+    const m = state.models.find((x) => x.id === id);
     const size = m && m.size ? " (" + m.size + ")" : "";
     const ok = await confirmInstall(
       tr("Установить модель?"),
       tr(
         "Будет скачана модель {name}{size}. Это может занять время и место на диске. Установить?",
-        { name, size },
+        { name: modelName(id), size },
       ),
     );
-    if (!ok) return;
+    if (ok) await startModelPull(id);
+  }
+  async function startModelPull(id: string) {
+    const name = modelName(id);
     state.modelPullId = id;
     renderModels();
     taskSet("model:" + id, {
@@ -441,14 +494,24 @@ export function createInstallations({
       toast(tr("Не удалось выполнить действие: {e}", { e: errorMessage(e) }));
     }
   }
+  function changedFiles(name: string) {
+    return (
+      tr(
+        "Файлы {name} на этом компьютере не прошли проверку: они изменились или установлены ещё до её появления. Поэтому {name} не запускается, его нужно установить заново.",
+        { name },
+      ) + " "
+    );
+  }
   async function installWhisperFlow() {
     const base = /base/.test(state.settings.voice_quality || "");
+    const { model, changed } = state.bootstrap?.voice || {};
     const ok = await confirmInstall(
       tr("Установить распознавание речи?"),
-      tr(
-        "Для голосового ввода нужен Whisper. Он работает на вашем компьютере и не отправляет вашу речь в интернет. Нужно скачать примерно {size}; если в системе нет компонентов Visual C++, они тоже будут установлены. Установить сейчас?",
-        { size: sizeMb(base ? 140 : 470) },
-      ),
+      (changed ? changedFiles("Whisper") : "") +
+        tr(
+          "Для голосового ввода нужен Whisper. Он работает на вашем компьютере и не отправляет вашу речь в интернет. Нужно скачать примерно {size}; если в системе нет компонентов Visual C++, они тоже будут установлены. Установить сейчас?",
+          { size: sizeMb(model ? 9 : base ? 140 : 470) },
+        ),
     );
     if (!ok) return;
     taskSet("whisper", {
@@ -459,13 +522,18 @@ export function createInstallations({
     });
     await requestInstallation("whisper", () => api().prepare_voice());
   }
-  async function installVoiceFlow(voice: string, text: string) {
+  async function installVoiceFlow(
+    voice: string,
+    text: string,
+    changed: boolean,
+  ) {
     const ok = await confirmInstall(
       tr("Установить голос для озвучивания?"),
-      tr(
-        "Для озвучивания нужен голос Piper «{voice}». Он работает на вашем компьютере. Скачать и установить его сейчас?",
-        { voice: voice || "" },
-      ),
+      (changed ? changedFiles("Piper") : "") +
+        tr(
+          "Для озвучивания нужен голос Piper «{voice}». Он работает на вашем компьютере. Скачать и установить его сейчас?",
+          { voice: voice || "" },
+        ),
     );
     if (!ok) return;
     state.pendingSpeak = text;
@@ -487,10 +555,12 @@ export function createInstallations({
     keepTaskResult,
     pullModelFlow,
     renderTasks,
+    resumeModelPull,
     startDevInstallSimulation,
     stopDevInstallSimulation,
     taskEnd,
     taskSet,
     tasks,
+    updateOllamaFlow,
   };
 }

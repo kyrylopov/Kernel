@@ -13,7 +13,8 @@ interface State {
   voiceOwner: string | null | undefined;
   bootstrap: Bootstrap | null;
   connectionPoll: number;
-  startupChatsUpdated: boolean;
+  /* how many history_changed events have come */
+  historyEvents: number;
   settings: Settings;
   developerSettings: DeveloperSettings;
   chats: Chat[];
@@ -36,13 +37,14 @@ interface State {
   processor: ScriptProcessorNode | null;
   voiceChunks: Float32Array[];
   fileReadPending: number;
-  lastAnswer: string;
-  lastUserText: string;
   sendPending: boolean;
   pendingAttachments: Attachment[];
   earlyEvents: [string, ChatEvent][];
   genChatId: string | null;
   liveRaw: string;
+  liveThinking: string;
+  /* why the last request of a chat failed; shown while the chat has the same number of messages */
+  chatErrors: Map<string | null, { length: number; text: string }>;
   voiceSource: MediaStreamAudioSourceNode | null;
   voiceRate: number;
   voiceSamples: number;
@@ -57,7 +59,7 @@ export const state: State = {
   voiceOwner: undefined,
   bootstrap: null,
   connectionPoll: 0,
-  startupChatsUpdated: false,
+  historyEvents: 0,
   settings: {},
   developerSettings: {},
   chats: [],
@@ -75,13 +77,13 @@ export const state: State = {
   processor: null,
   voiceChunks: [],
   fileReadPending: 0,
-  lastAnswer: "",
-  lastUserText: "",
   sendPending: false,
   pendingAttachments: [],
   earlyEvents: [],
   genChatId: null,
   liveRaw: "",
+  liveThinking: "",
+  chatErrors: new Map(),
   voiceSource: null,
   voiceRate: 16000,
   voiceSamples: 0,
@@ -111,12 +113,15 @@ export function beginGeneration(result: { task_id: string; chat_id: string }) {
   state.taskId = result.task_id;
   state.chatId = result.chat_id || state.chatId;
   state.genChatId = state.chatId;
+  state.chatErrors.delete(state.chatId);
   state.generating = true;
   state.liveRaw = "";
+  state.liveThinking = "";
 }
 export function finishGeneration() {
   state.taskId = null;
   state.generating = false;
   state.genChatId = null;
   state.liveRaw = "";
+  state.liveThinking = "";
 }
