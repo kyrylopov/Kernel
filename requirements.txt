@@ -1,5 +1,0 @@
-# The versions inside the released Kernel AI.exe. After changing one, run the tests and rebuild.
-pywebview==6.2.1
-psutil==7.2.2
-pypdf==7.3.1
-certifi==2026.11.20
